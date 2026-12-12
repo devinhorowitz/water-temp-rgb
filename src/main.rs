@@ -1,0 +1,405 @@
+//! water-temp-rgb: colour RGB memory by custom-loop water temperature.
+//!
+//! Temperature: one register of the Nuvoton NCT6701D hardware monitor (the board's T_Sensor
+//! header), read through the PawnIO driver's LpcIO module. Lights: OpenRGB's SDK server.
+//! No dependencies beyond the Rust standard library. Must run as administrator.
+//!
+//!   water-temp-rgb            run forever
+//!   water-temp-rgb --once     print the temperature and colour once
+//!   water-temp-rgb --demo     sweep 32..52 C without touching the sensor
+#![windows_subsystem = "windows"]
+
+use std::ffi::c_void;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------- settings
+/// Temperature (C) -> RGB stops, blended linearly: blue, cyan, green, yellow, orange, red.
+const STOPS: [(f32, [f32; 3]); 6] = [
+    (34.0, [0.0, 60.0, 255.0]),
+    (38.0, [0.0, 200.0, 200.0]),
+    (41.0, [0.0, 220.0, 60.0]),
+    (44.0, [230.0, 200.0, 0.0]),
+    (47.0, [255.0, 100.0, 0.0]),
+    (50.0, [255.0, 0.0, 0.0]),
+];
+const BRIGHTNESS: f32 = 0.6;
+/// Smoothing factor per poll; lower drifts more gently.
+const ALPHA: f32 = 0.15;
+const POLL: Duration = Duration::from_secs(3);
+/// AUXTIN3 on the ASUS ROG STRIX X870-I GAMING WIFI = the T_Sensor header.
+const T_SENSOR_REG: u16 = 0x495;
+const NUVOTON_CHIP_ID: u64 = 0xD8;
+const DEVICE_NAME_FILTER: &str = "Vengeance";
+const OPENRGB_ADDR: &str = "127.0.0.1:6742";
+const PAWNIO_DLL: &str = r"C:\Program Files\PawnIO\PawnIOLib.dll";
+const LPCIO_MODULE: &str = r"C:\Program Files\OpenRGB\LpcIO.bin";
+/// Mutex other monitoring tools (HWiNFO, LibreHardwareMonitor, ...) use for this bus.
+const ISA_MUTEX: &str = r"Global\Access_ISABUS.HTP.Method";
+
+fn colour(t: f32) -> [u8; 3] {
+    let mut c = if t <= STOPS[0].0 { STOPS[0].1 } else { STOPS[STOPS.len() - 1].1 };
+    for pair in STOPS.windows(2) {
+        let ((t0, c0), (t1, c1)) = (pair[0], pair[1]);
+        if t >= t0 && t <= t1 {
+            let f = (t - t0) / (t1 - t0);
+            c = [0, 1, 2].map(|i| c0[i] + (c1[i] - c0[i]) * f);
+            break;
+        }
+    }
+    c.map(|v| (v * BRIGHTNESS) as u8)
+}
+
+// ---------------------------------------------------------------- Windows FFI
+type Handle = *mut c_void;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+    fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
+    fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn ReleaseMutex(handle: Handle) -> i32;
+    fn AttachConsole(pid: u32) -> i32;
+}
+
+type OpenFn = unsafe extern "system" fn(*mut Handle) -> i32;
+type LoadFn = unsafe extern "system" fn(Handle, *const u8, usize) -> i32;
+type ExecFn =
+    unsafe extern "system" fn(Handle, *const u8, *const u64, usize, *mut u64, usize, *mut usize) -> i32;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ---------------------------------------------------------------- sensor
+struct Sensor {
+    exec: ExecFn,
+    pawnio: Handle,
+    mutex: Handle,
+    base: u16,
+}
+
+impl Sensor {
+    fn open() -> Result<Sensor, String> {
+        // SAFETY: plain Win32 calls with valid, NUL-terminated strings; the function pointers
+        // come from PawnIOLib's documented exports and are checked for null before use.
+        unsafe {
+            let dll = LoadLibraryW(wide(PAWNIO_DLL).as_ptr());
+            if dll.is_null() {
+                return Err(format!("cannot load {PAWNIO_DLL}"));
+            }
+            let sym = |name: &[u8]| -> Result<*const c_void, String> {
+                let p = GetProcAddress(dll, name.as_ptr());
+                if p.is_null() { Err("PawnIOLib export missing".into()) } else { Ok(p) }
+            };
+            let open: OpenFn = std::mem::transmute(sym(b"pawnio_open\0")?);
+            let load: LoadFn = std::mem::transmute(sym(b"pawnio_load\0")?);
+            let exec: ExecFn = std::mem::transmute(sym(b"pawnio_execute\0")?);
+
+            let mut pawnio: Handle = std::ptr::null_mut();
+            if open(&mut pawnio) != 0 {
+                return Err("cannot open PawnIO (not running as administrator?)".into());
+            }
+            let blob = std::fs::read(LPCIO_MODULE).map_err(|e| format!("{LPCIO_MODULE}: {e}"))?;
+            if load(pawnio, blob.as_ptr(), blob.len()) != 0 {
+                return Err("PawnIO rejected the LpcIO module".into());
+            }
+            let mutex = CreateMutexW(std::ptr::null(), 0, wide(ISA_MUTEX).as_ptr());
+            let mut s = Sensor { exec, pawnio, mutex, base: 0 };
+            s.base = s.locked(|s| s.find_base())?;
+            Ok(s)
+        }
+    }
+
+    fn call(&self, name: &[u8], input: &[u64], want_output: bool) -> Result<u64, String> {
+        let (mut out, mut returned) = ([0u64; 1], 0usize);
+        // SAFETY: `name` is NUL-terminated, the slices outlive the call and sizes match.
+        let hr = unsafe {
+            (self.exec)(
+                self.pawnio,
+                name.as_ptr(),
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                usize::from(want_output),
+                &mut returned,
+            )
+        };
+        if hr != 0 {
+            let n = String::from_utf8_lossy(&name[..name.len() - 1]).into_owned();
+            return Err(format!("{n} failed: 0x{:08X}", hr as u32));
+        }
+        Ok(out[0])
+    }
+    fn inb(&self, port: u16) -> Result<u8, String> {
+        Ok(self.call(b"ioctl_pio_inb\0", &[port as u64], true)? as u8)
+    }
+    fn outb(&self, port: u16, value: u8) -> Result<(), String> {
+        self.call(b"ioctl_pio_outb\0", &[port as u64, value as u64], false).map(|_| ())
+    }
+
+    /// Runs `f` while holding the cross-process ISA bus mutex.
+    fn locked<T>(&mut self, f: impl FnOnce(&mut Sensor) -> Result<T, String>) -> Result<T, String> {
+        // SAFETY: `mutex` is a handle we created; 0 = acquired, 0x80 = acquired (abandoned).
+        let got = unsafe { WaitForSingleObject(self.mutex, 2000) };
+        if got != 0 && got != 0x80 {
+            return Err("sensor bus busy".into());
+        }
+        let r = f(self);
+        unsafe { ReleaseMutex(self.mutex) };
+        r
+    }
+
+    /// Finds the hardware monitor's I/O base via the Super I/O configuration registers.
+    fn find_base(&mut self) -> Result<u16, String> {
+        for (slot, port) in [(0u64, 0x2Eu16), (1, 0x4E)] {
+            self.call(b"ioctl_select_slot\0", &[slot], false)?;
+            self.outb(port, 0x87)?; // enter configuration mode
+            self.outb(port, 0x87)?;
+            let found = (|| -> Result<Option<u16>, String> {
+                if self.call(b"ioctl_superio_inb\0", &[0x20], true)? & 0xFF != NUVOTON_CHIP_ID {
+                    return Ok(None);
+                }
+                self.call(b"ioctl_find_bars\0", &[], false)?;
+                self.call(b"ioctl_superio_outb\0", &[0x07, 0x0B], false)?; // hardware-monitor device
+                let base = self.call(b"ioctl_superio_inw\0", &[0x60], true)? as u16 & 0xFFF8;
+                Ok((base >= 0x100).then_some(base))
+            })();
+            self.outb(port, 0xAA)?; // leave configuration mode
+            if let Some(base) = found? {
+                return Ok(base);
+            }
+        }
+        Err("Nuvoton hardware monitor not found".into())
+    }
+
+    /// Reads the water temperature in degrees C. `None` means an implausible value.
+    fn read(&mut self) -> Result<Option<f32>, String> {
+        let raw = self.locked(|s| {
+            let (index, data) = (s.base + 5, s.base + 6);
+            s.outb(index, 0x4E)?; // bank select register
+            let old_bank = s.inb(data)?;
+            s.outb(data, (T_SENSOR_REG >> 8) as u8)?;
+            s.outb(index, T_SENSOR_REG as u8)?;
+            let value = s.inb(data);
+            s.outb(index, 0x4E)?;
+            s.outb(data, old_bank)?;
+            value
+        })?;
+        Ok((5..=95).contains(&raw).then_some(raw as f32))
+    }
+}
+
+// ---------------------------------------------------------------- OpenRGB client
+struct Lights {
+    stream: TcpStream,
+    /// (device index, LED count)
+    devices: Vec<(u32, u16)>,
+}
+
+fn send(s: &mut TcpStream, device: u32, id: u32, payload: &[u8]) -> std::io::Result<()> {
+    let mut packet = Vec::with_capacity(16 + payload.len());
+    packet.extend_from_slice(b"ORGB");
+    for v in [device, id, payload.len() as u32] {
+        packet.extend_from_slice(&v.to_le_bytes());
+    }
+    packet.extend_from_slice(payload);
+    s.write_all(&packet)
+}
+
+/// Waits for the reply to request `id`, skipping unrelated notifications.
+fn reply(s: &mut TcpStream, id: u32) -> std::io::Result<Vec<u8>> {
+    loop {
+        let mut header = [0u8; 16];
+        s.read_exact(&mut header)?;
+        let got = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let size = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        if size > 1 << 20 {
+            return Err(std::io::Error::other("oversized packet"));
+        }
+        let mut body = vec![0u8; size];
+        s.read_exact(&mut body)?;
+        if got == id {
+            return Ok(body);
+        }
+    }
+}
+
+/// Cursor over a controller description (protocol version 0 layout).
+struct Cur<'a>(&'a [u8]);
+impl<'a> Cur<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (a, b) = self.0.split_at_checked(n)?;
+        self.0 = b;
+        Some(a)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn string(&mut self) -> Option<String> {
+        let n = self.u16()? as usize;
+        let b = self.take(n)?;
+        Some(String::from_utf8_lossy(b.strip_suffix(&[0]).unwrap_or(b)).into_owned())
+    }
+}
+
+/// Returns (name, LED count) from a controller description.
+fn parse_controller(blob: &[u8]) -> Option<(String, u16)> {
+    let mut c = Cur(blob);
+    c.take(8)?; // data size, device type
+    let name = c.string()?;
+    for _ in 0..4 {
+        c.string()?; // description, version, serial, location
+    }
+    let modes = c.u16()?;
+    c.take(4)?; // active mode
+    for _ in 0..modes {
+        c.string()?;
+        c.take(36)?; // nine 32-bit fields
+        let colours = c.u16()? as usize;
+        c.take(colours * 4)?;
+    }
+    let zones = c.u16()?;
+    for _ in 0..zones {
+        c.string()?;
+        c.take(16)?; // type, min, max, count
+        let matrix = c.u16()? as usize;
+        c.take(matrix)?;
+    }
+    Some((name, c.u16()?))
+}
+
+impl Lights {
+    fn connect() -> std::io::Result<Lights> {
+        let mut s = TcpStream::connect(OPENRGB_ADDR)?;
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        s.set_write_timeout(Some(Duration::from_secs(3)))?;
+        send(&mut s, 0, 50, b"water-temp-rgb\0")?; // client name
+        send(&mut s, 0, 0, &[])?; // controller count
+        let count = reply(&mut s, 0)?;
+        let count = u32::from_le_bytes(count.get(..4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+        let mut devices = Vec::new();
+        for i in 0..count.min(64) {
+            send(&mut s, i, 1, &[])?; // controller data
+            if let Some((name, leds)) = parse_controller(&reply(&mut s, 1)?) {
+                if name.contains(DEVICE_NAME_FILTER) && leds > 0 {
+                    send(&mut s, i, 1100, &[])?; // switch to direct ("custom") mode
+                    devices.push((i, leds));
+                }
+            }
+        }
+        if devices.is_empty() {
+            return Err(std::io::Error::other("no matching RGB device in OpenRGB"));
+        }
+        Ok(Lights { stream: s, devices })
+    }
+
+    fn set(&mut self, [r, g, b]: [u8; 3]) -> std::io::Result<()> {
+        for &(device, leds) in &self.devices {
+            let mut p = Vec::with_capacity(6 + leds as usize * 4);
+            p.extend_from_slice(&(6 + leds as u32 * 4).to_le_bytes());
+            p.extend_from_slice(&leds.to_le_bytes());
+            for _ in 0..leds {
+                p.extend_from_slice(&[r, g, b, 0]);
+            }
+            send(&mut self.stream, device, 1050, &p)?; // update LEDs
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- main
+/// Prints to the console we were started from (this is a windowless program).
+fn say(msg: &str) {
+    // SAFETY: AttachConsole takes no pointers; u32::MAX means "parent process".
+    unsafe { AttachConsole(u32::MAX) };
+    if let Ok(mut con) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+        let _ = writeln!(con, "{msg}");
+    }
+}
+
+/// Keeps the last error next to the executable so a background failure is visible.
+fn log_error(msg: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::write(exe.with_extension("log"), format!("{msg}\n"));
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let demo = args.iter().any(|a| a == "--demo");
+
+    if args.iter().any(|a| a == "--once") {
+        match Sensor::open().and_then(|mut s| s.read()) {
+            Ok(Some(t)) => say(&format!("T_Sensor {t:.0} C  colour {:?}", colour(t))),
+            Ok(None) => say("T_Sensor returned an implausible value"),
+            Err(e) => say(&format!("error: {e}")),
+        }
+        return;
+    }
+
+    let mut sensor = None;
+    let mut lights: Option<Lights> = None;
+    let mut smoothed: Option<f32> = None;
+    let mut sent: Option<([u8; 3], Instant)> = None;
+    let mut sweep = 32.0f32;
+    let mut last_error = String::new();
+    let mut fail = |e: String| {
+        if e != last_error {
+            log_error(&e);
+            last_error = e;
+        }
+    };
+
+    loop {
+        let reading = if demo {
+            sweep = if sweep < 52.0 { sweep + 0.5 } else { 32.0 };
+            Some(sweep)
+        } else {
+            if sensor.is_none() {
+                match Sensor::open() {
+                    Ok(s) => sensor = Some(s),
+                    Err(e) => fail(e),
+                }
+            }
+            match sensor.as_mut().map(Sensor::read) {
+                Some(Ok(t)) => t,
+                Some(Err(e)) => {
+                    fail(e);
+                    None
+                }
+                None => None,
+            }
+        };
+
+        if let Some(t) = reading {
+            let s = smoothed.map_or(t, |old| old + ALPHA * (t - old));
+            smoothed = Some(s);
+            let rgb = colour(s);
+            // Resend only on change, plus a refresh once a minute in case something else set the LEDs.
+            let stale = sent.map_or(true, |(c, at)| c != rgb || at.elapsed() > Duration::from_secs(60));
+            if stale {
+                if lights.is_none() {
+                    match Lights::connect() {
+                        Ok(l) => lights = Some(l),
+                        Err(e) => fail(format!("OpenRGB: {e}")),
+                    }
+                }
+                if let Some(l) = lights.as_mut() {
+                    match l.set(rgb) {
+                        Ok(()) => sent = Some((rgb, Instant::now())),
+                        Err(e) => {
+                            fail(format!("OpenRGB: {e}"));
+                            lights = None; // reconnect next round
+                            sent = None;
+                        }
+                    }
+                }
+            }
+        }
+        sleep(if demo { Duration::from_millis(300) } else { POLL });
+    }
+}
