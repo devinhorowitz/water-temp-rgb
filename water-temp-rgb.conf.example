@@ -36,6 +36,12 @@ stick = 150, 0, 255
 stick_reactive = 1
 # How strongly the keys around a pressed stick key take on its colour, 0 to 1 (0 = off).
 stick_glow = 0.7
+# 1 = every key switches to the `press` colour while Windows sees it held down; 0 = off.
+keys_reactive = 1
+press = 255, 255, 255
+press_brightness = 1.0
+# Seconds a key takes to fade back after release (0 = instant).
+press_fade = 0.2
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1

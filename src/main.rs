@@ -59,6 +59,12 @@ stick = 150, 0, 255
 stick_reactive = 1
 # How strongly the keys around a pressed stick key take on its colour, 0 to 1 (0 = off).
 stick_glow = 0.7
+# 1 = every key switches to the `press` colour while Windows sees it held down; 0 = off.
+keys_reactive = 1
+press = 255, 255, 255
+press_brightness = 1.0
+# Seconds a key takes to fade back after release (0 = instant).
+press_fade = 0.2
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1
@@ -74,6 +80,9 @@ stop = 50, 255, 0, 0
 ";
 const POLL: Duration = Duration::from_secs(3);
 const FRAME: Duration = Duration::from_millis(100);
+/// Loop period while key presses are being followed; the keyboard is redrawn this often
+/// only while a key is held or fading.
+const TICK: Duration = Duration::from_millis(25);
 /// AUXTIN3 on the ASUS ROG STRIX X870-I GAMING WIFI = the T_Sensor header.
 const T_SENSOR_REG: u16 = 0x495;
 const NUVOTON_CHIP_ID: u64 = 0xD8;
@@ -108,6 +117,10 @@ struct Config {
     profile: i8,
     stick_reactive: bool,
     stick_glow: f32,
+    keys_reactive: bool,
+    press: [f32; 3],
+    press_brightness: f32,
+    press_fade: f32,
     /// Temperature (C) -> RGB, in rising temperature order.
     stops: Vec<(f32, [f32; 3])>,
 }
@@ -133,6 +146,10 @@ impl Config {
             profile: 0,
             stick_reactive: false,
             stick_glow: 0.0,
+            keys_reactive: false,
+            press: [0.0; 3],
+            press_brightness: 0.0,
+            press_fade: 0.0,
             stops: Vec::new(),
         };
         c.apply(DEFAULT_CONFIG);
@@ -162,6 +179,10 @@ impl Config {
                 Some(("ripple_hue", [v])) => { self.ripple_hue = v.clamp(0.0, 10.0); true }
                 Some(("ripple_period", [v])) => { self.ripple_period = v.clamp(0.5, 600.0); true }
                 Some(("ripple_length", [v])) => { self.ripple_length = v.clamp(1.0, 1000.0); true }
+                Some(("keys_reactive", [v])) => { self.keys_reactive = *v != 0.0; true }
+                Some(("press_brightness", [v])) => { self.press_brightness = v.clamp(0.0, 1.0); true }
+                Some(("press_fade", [v])) => { self.press_fade = v.clamp(0.0, 5.0); true }
+                Some(("press", [r, g, b])) => { self.press = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("stick_glow", [v])) => { self.stick_glow = v.clamp(0.0, 1.0); true }
                 Some(("stick_reactive", [v])) => { self.stick_reactive = *v != 0.0; true }
                 Some(("keyboard", [v])) => { self.keyboard = *v != 0.0; true }
@@ -242,7 +263,19 @@ impl Config {
     }
 
     /// Colour of one keyboard LED, by its index in the Q6 HE's LED order.
-    fn key(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 4]) -> [u8; 3] {
+    fn key(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 4], pressed: f32) -> [u8; 3] {
+        let base = self.key_base(t, seconds, led, profile, depth);
+        // In the joystick profile the stick keys show their analog depth instead.
+        let analog = profile == 3 && self.stick_reactive && KEYS_STICK.contains(&led);
+        if pressed <= 0.0 || analog {
+            return base;
+        }
+        let target = dim(self.press, self.press_brightness);
+        [0, 1, 2].map(|c| (base[c] as f32 + (target[c] as f32 - base[c] as f32) * pressed) as u8)
+    }
+
+    /// Colour of one keyboard LED before the key-press highlight.
+    fn key_base(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 4]) -> [u8; 3] {
         let tau = std::f32::consts::TAU;
         if KEYS_RED.contains(&led) {
             return if t >= self.overheat {
@@ -257,26 +290,30 @@ impl Config {
                 return dim(self.stick, 0.6 + 0.25 * pulse);
             }
             // Resting: a dim slow pulse. Pressed: brighter with depth, whitening near the bottom.
-            // The square root makes the first millimetre of travel clearly visible.
-            let d = depth[i].clamp(0.0, 1.0).sqrt();
+            let d = press(depth[i]);
             let idle = 0.22 + 0.06 * pulse;
-            let white = 0.7 * d * d;
+            let white = d * d; // pure white at the bottom
             return dim(self.stick.map(|c| c + (255.0 - c) * white), idle + (1.0 - idle) * d);
         }
         let marked = (1..=3).contains(&profile) && led == KEYS_PROFILE[profile as usize - 1];
         // Num Lock is left alone: the keyboard's firmware draws its own indicator on that key.
+        if marked && profile == 3 {
+            // The joystick profile's marker pulses in the stick colour so it is hard to miss.
+            let beat = 0.5 + 0.5 * (tau * seconds / 1.2).sin();
+            return dim(self.stick.map(|c| c + (255.0 - c) * 0.25 * beat), 0.3 + 0.7 * beat);
+        }
         if marked {
             return dim(self.marker, self.marker_brightness);
         }
         // Keys next to a pressed stick key pick up some of its colour.
         let glow = if profile == 3 && self.stick_reactive {
             let near = (0..4).filter(|&i| STICK_NEIGHBOURS[i].contains(&led));
-            self.stick_glow * near.map(|i| depth[i].clamp(0.0, 1.0).sqrt()).fold(0.0, f32::max)
+            self.stick_glow * near.map(|i| press(depth[i])).fold(0.0, f32::max)
         } else {
             0.0
         };
         let lit = |base: [u8; 3]| {
-            let target = dim(self.stick, 0.85);
+            let target = dim(self.stick.map(|c| c + (255.0 - c) * 0.3), 1.0);
             [0, 1, 2].map(|c| (base[c] as f32 + (target[c] as f32 - base[c] as f32) * glow) as u8)
         };
         if KEYS_BLACK.contains(&led) || KEYS_BLACK_MORE.contains(&led) {
@@ -289,6 +326,12 @@ impl Config {
         let pos = across * 21.0 / self.ripple_length.max(1.0) * 0.5 + row as f32 * 0.08;
         lit(dim(self.wave(t, seconds, pos), self.keyboard_brightness))
     }
+}
+
+/// Press response, 0 to 1: full by half travel, with most of the change in the first
+/// millimetre.
+fn press(depth: f32) -> f32 {
+    (depth * 2.0).clamp(0.0, 1.0).sqrt()
 }
 
 fn dim(c: [f32; 3], brightness: f32) -> [u8; 3] {
@@ -313,6 +356,34 @@ const KEYS_STICK: [usize; 4] = [43, 63, 64, 65];
 /// Keys around W, A, S and D (same order): 2 3 Q E / Q Caps Shift Z / Z X / E R F X C.
 const STICK_NEIGHBOURS: [&[usize]; 4] =
     [&[22, 23, 42, 44], &[42, 62, 78, 79], &[79, 80], &[44, 45, 66, 80, 81]];
+/// Windows virtual-key code for each LED's key, in LED order (0 = none). Numpad Enter shares
+/// its code with Enter and Fn has none, so those two never light.
+#[rustfmt::skip]
+const KEY_CODES: [u8; KEY_COUNT] = [
+    0x1B, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x2C, 0, 0, 0x7C, 0x7D, 0x7E, 0x7F,
+    0xC0, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xBD, 0xBB, 0x08, 0x2D, 0x24, 0x21, 0x90, 0x6F, 0x6A, 0x6D,
+    0x09, 0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F, 0x50, 0xDB, 0xDD, 0xDC, 0x2E, 0x23, 0x22, 0x67, 0x68, 0x69, 0x6B,
+    0x14, 0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xBA, 0xDE, 0x0D, 0x64, 0x65, 0x66,
+    0xA0, 0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBF, 0xA1, 0x26, 0x61, 0x62, 0x63, 0,
+    0xA2, 0x5B, 0xA4, 0x20, 0xA5, 0x5C, 0, 0xA3, 0x25, 0x28, 0x27, 0x60, 0x6E,
+];
+/// Media keys the F7-F12 positions send in the keyboard's media layer (LED 7 onwards).
+const MEDIA_CODES: [u8; 6] = [0xB1, 0xB3, 0xB0, 0xAD, 0xAE, 0xAF];
+
+/// Updates each key's highlight level: 1 while Windows reports it held, fading after release.
+/// Key state is only used for the lights; it is never stored or sent anywhere.
+fn poll_keys(levels: &mut [f32; KEY_COUNT], fade_step: f32) -> bool {
+    let mut any = false;
+    for (led, level) in levels.iter_mut().enumerate() {
+        // SAFETY: GetAsyncKeyState takes no pointers; the top bit means "currently down".
+        let down = |code: u8| code != 0 && unsafe { GetAsyncKeyState(code as i32) } < 0;
+        let media = led.checked_sub(7).and_then(|i| MEDIA_CODES.get(i)).copied().unwrap_or(0);
+        *level = if down(KEY_CODES[led]) || down(media) { 1.0 } else { (*level - fade_step).max(0.0) };
+        any |= *level > 0.0;
+    }
+    any
+}
+
 const KEYBOARD_NAME_FILTER: &str = "Keychron";
 
 fn config_path() -> std::path::PathBuf {
@@ -339,6 +410,11 @@ extern "system" {
     fn WriteFile(file: Handle, data: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
     fn ReadFile(file: Handle, data: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(key: i32) -> i16;
 }
 
 
@@ -756,7 +832,7 @@ impl Lights {
     }
 
     /// Sends one animation frame for water temperature `t`.
-    fn frame(&mut self, config: &Config, t: f32, seconds: f32, keyboard_only: bool) -> std::io::Result<()> {
+    fn frame(&mut self, config: &Config, t: f32, seconds: f32, keyboard_only: bool, pressed: &[f32; KEY_COUNT]) -> std::io::Result<()> {
         let profile = match config.profile {
             -1 => PROFILE.load(Ordering::Relaxed),
             forced => forced as u8,
@@ -783,7 +859,7 @@ impl Lights {
             p.extend_from_slice(&leds.to_le_bytes());
             for led in 0..leds as usize {
                 let [r, g, b] = if keyboard {
-                    config.key(t, seconds, led, profile, depth)
+                    config.key(t, seconds, led, profile, depth, pressed[led])
                 } else {
                     config.ripple(t, seconds, led, stick)
                 };
@@ -875,6 +951,8 @@ fn main() {
     let mut next_poll = started;
     let mut next_connect = started;
     let mut next_full = started;
+    let mut fast = false;
+    let mut pressed = [0.0f32; KEY_COUNT];
 
     loop {
         let now = Instant::now();
@@ -926,25 +1004,31 @@ fn main() {
                 }
             }
             if let Some(l) = lights.as_mut() {
-                // Every FRAME all devices are updated; in between, only the keyboard (fast mode).
+                // Every FRAME all devices are updated; in between, only the keyboard, and only
+                // while something on it is changing quickly.
                 let full = now >= next_full;
                 if full {
                     next_full = now + FRAME;
                 }
-                if let Err(e) = l.frame(&config, t, started.elapsed().as_secs_f32(), !full) {
-                    fail(format!("OpenRGB: {e}"));
-                    lights = None; // reconnect after a pause
-                    next_connect = now + POLL;
+                if full || fast {
+                    if let Err(e) = l.frame(&config, t, started.elapsed().as_secs_f32(), !full, &pressed) {
+                        fail(format!("OpenRGB: {e}"));
+                        lights = None; // reconnect after a pause
+                        next_connect = now + POLL;
+                    }
                 }
             }
         }
-        // While the joystick profile is active, redraw the keyboard faster so the stick keys
-        // track the fingers.
-        let fast = config.keyboard
+        let on = config.keyboard && lights.is_some();
+        // Follow key presses, and in the joystick profile the stick keys' depth.
+        let typing = on
+            && config.keys_reactive
+            && poll_keys(&mut pressed, TICK.as_secs_f32() / config.press_fade.max(0.001));
+        let stick = on
             && config.stick_reactive
-            && lights.is_some()
             && matches!((config.profile, PROFILE.load(Ordering::Relaxed)), (3, _) | (-1, 3));
-        WANT_DEPTH.store(fast, Ordering::Relaxed);
-        sleep(if fast { FRAME / 4 } else { FRAME });
+        WANT_DEPTH.store(stick, Ordering::Relaxed);
+        fast = typing || stick;
+        sleep(if on && (config.keys_reactive || stick) { TICK } else { FRAME });
     }
 }

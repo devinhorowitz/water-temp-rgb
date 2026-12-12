@@ -49,7 +49,8 @@ arrows:
 | White keys | Water colour with the ripple |
 | Black keys | Water colour, dim and flat |
 | Esc, Enter, arrows | Steady `accent` colour; they pulse red above the `overheat` temperature |
-| F13 / F14 / F15 | The one for the active analog profile is lit in the `marker` colour |
+| F13 / F14 / F15 | The one for the active analog profile is lit in the `marker` colour; the joystick profile's pulses in the `stick` colour |
+| Any key | Switches to the `press` colour while Windows reports it held, then fades back |
 | W, A, S, D | `stick` colour while profile 3 (joystick) is active: dim at rest, brighter and whiter the further each key is pressed, with a glow on the neighbouring keys |
 | Num Lock | Left to the keyboard's own indicator |
 
@@ -59,6 +60,9 @@ profile keys with no firmware change. The firmware reloads its saved effect afte
 switch; the program notices that (VIA "get RGB effect") and asks OpenRGB for direct mode again.
 Key depth for the stick keys comes from Keychron's read-only "realtime travel" request
 (`A9 30 row col`); while profile 3 is active the keyboard is redrawn about 40 times a second.
+Held keys are found with `GetAsyncKeyState`, 40 times a second; that state is used only for the
+lights and is never stored or sent. Fn and numpad Enter cannot be told apart this way and do
+not light.
 The zone key lists are constants in `src/main.rs` (`KEYS_RED`, `KEYS_BLACK`, ...).
 
 ## Other boards
