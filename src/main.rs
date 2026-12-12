@@ -9,6 +9,8 @@
 //!   water-temp-rgb --demo     sweep 32..52 C without touching the sensor
 #![windows_subsystem = "windows"]
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -37,6 +39,25 @@ ripple_hue = 1.5
 ripple_period = 5
 # Wavelength in LEDs (a stick has 10).
 ripple_length = 10
+
+# Keyboard (Keychron Q6 HE). keyboard = 0 leaves the keyboard alone.
+keyboard = 1
+# Brightness of the white keys (water colour with ripple) and of the black keys (flat, dim).
+keyboard_brightness = 0.35
+keyboard_black_brightness = 0.12
+# Red keys (Esc, Enter, arrows): steady colour and brightness, so the caps stay red.
+accent = 255, 140, 60
+accent_brightness = 0.5
+# Water temperature at which the red keys start pulsing red.
+overheat = 47
+# Active-profile marker (the F13/F14/F15 key): colour and brightness.
+marker = 255, 255, 255
+marker_brightness = 0.8
+# Colour of W, A, S, D while the joystick profile is active.
+stick = 150, 0, 255
+# Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
+# 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
+profile = -1
 
 # Colour scale: stop = temperature C, red, green, blue (0-255). At least two, coldest first.
 # Colours blend smoothly between stops.
@@ -71,6 +92,16 @@ struct Config {
     ripple_hue: f32,
     ripple_period: f32,
     ripple_length: f32,
+    keyboard: bool,
+    keyboard_brightness: f32,
+    keyboard_black_brightness: f32,
+    accent: [f32; 3],
+    accent_brightness: f32,
+    overheat: f32,
+    marker: [f32; 3],
+    marker_brightness: f32,
+    stick: [f32; 3],
+    profile: i8,
     /// Temperature (C) -> RGB, in rising temperature order.
     stops: Vec<(f32, [f32; 3])>,
 }
@@ -84,6 +115,16 @@ impl Config {
             ripple_hue: 0.0,
             ripple_period: 1.0,
             ripple_length: 1.0,
+            keyboard: false,
+            keyboard_brightness: 0.0,
+            keyboard_black_brightness: 0.0,
+            accent: [0.0; 3],
+            accent_brightness: 0.0,
+            overheat: 100.0,
+            marker: [0.0; 3],
+            marker_brightness: 0.0,
+            stick: [0.0; 3],
+            profile: 0,
             stops: Vec::new(),
         };
         c.apply(DEFAULT_CONFIG);
@@ -113,6 +154,16 @@ impl Config {
                 Some(("ripple_hue", [v])) => { self.ripple_hue = v.clamp(0.0, 10.0); true }
                 Some(("ripple_period", [v])) => { self.ripple_period = v.clamp(0.5, 600.0); true }
                 Some(("ripple_length", [v])) => { self.ripple_length = v.clamp(1.0, 1000.0); true }
+                Some(("keyboard", [v])) => { self.keyboard = *v != 0.0; true }
+                Some(("keyboard_brightness", [v])) => { self.keyboard_brightness = v.clamp(0.0, 1.0); true }
+                Some(("keyboard_black_brightness", [v])) => { self.keyboard_black_brightness = v.clamp(0.0, 1.0); true }
+                Some(("accent_brightness", [v])) => { self.accent_brightness = v.clamp(0.0, 1.0); true }
+                Some(("marker_brightness", [v])) => { self.marker_brightness = v.clamp(0.0, 1.0); true }
+                Some(("overheat", [v])) => { self.overheat = *v; true }
+                Some(("profile", [v])) => { self.profile = v.clamp(-1.0, 3.0) as i8; true }
+                Some(("accent", [r, g, b])) => { self.accent = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
+                Some(("marker", [r, g, b])) => { self.marker = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
+                Some(("stick", [r, g, b])) => { self.stick = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("stop", [t, r, g, b])) => {
                     stops.push((*t, [*r, *g, *b].map(|c| c.clamp(0.0, 255.0))));
                     true
@@ -146,7 +197,8 @@ impl Config {
         (config, warnings)
     }
 
-    fn colour(&self, t: f32) -> [u8; 3] {
+    /// Full-brightness colour for temperature `t` on the scale.
+    fn scale(&self, t: f32) -> [f32; 3] {
         let stops = &self.stops;
         let mut c = if t <= stops[0].0 { stops[0].1 } else { stops[stops.len() - 1].1 };
         for pair in stops.windows(2) {
@@ -157,19 +209,78 @@ impl Config {
                 break;
             }
         }
-        c.map(|v| (v * self.brightness) as u8)
+        c
     }
 
-    /// Colour of one LED at `seconds` into the ripple. `led` counts along the stick, `stick` across.
-    fn ripple(&self, t: f32, seconds: f32, led: usize, stick: usize) -> [u8; 3] {
+    fn colour(&self, t: f32) -> [u8; 3] {
+        dim(self.scale(t), self.brightness)
+    }
+
+    /// Rippled colour at wave position `pos` (in wavelengths), before brightness.
+    fn wave(&self, t: f32, seconds: f32, pos: f32) -> [f32; 3] {
         let tau = std::f32::consts::TAU;
-        let pos = led as f32 / self.ripple_length + stick as f32 * 0.25;
         let bright = (tau * (seconds / self.ripple_period - pos)).sin();
         let hue = (tau * (seconds / (self.ripple_period * 1.6) + pos * 0.7)).sin();
         let gain = 1.0 + self.ripple_depth * bright;
-        self.colour(t + self.ripple_hue * hue).map(|v| (v as f32 * gain).min(255.0) as u8)
+        self.scale(t + self.ripple_hue * hue).map(|v| v * gain)
+    }
+
+    /// Colour of one memory LED. `led` counts along the stick, `stick` across.
+    fn ripple(&self, t: f32, seconds: f32, led: usize, stick: usize) -> [u8; 3] {
+        let pos = led as f32 / self.ripple_length + stick as f32 * 0.25;
+        dim(self.wave(t, seconds, pos), self.brightness)
+    }
+
+    /// Colour of one keyboard LED, by its index in the Q6 HE's LED order.
+    fn key(&self, t: f32, seconds: f32, led: usize, profile: u8) -> [u8; 3] {
+        let tau = std::f32::consts::TAU;
+        if KEYS_RED.contains(&led) {
+            return if t >= self.overheat {
+                dim([255.0, 0.0, 0.0], 0.55 + 0.45 * (tau * seconds).sin())
+            } else {
+                dim(self.accent, self.accent_brightness)
+            };
+        }
+        if profile == 3 && KEYS_STICK.contains(&led) {
+            return dim(self.stick, 0.6 + 0.25 * (tau * seconds / 3.0).sin());
+        }
+        let marked = (1..=3).contains(&profile) && led == KEYS_PROFILE[profile as usize - 1];
+        // Num Lock is left alone: the keyboard's firmware draws its own indicator on that key.
+        if marked {
+            return dim(self.marker, self.marker_brightness);
+        }
+        if KEYS_BLACK.contains(&led) || KEYS_BLACK_MORE.contains(&led) {
+            return dim(self.scale(t), self.keyboard_black_brightness);
+        }
+        // White keys: the ripple runs left to right, slightly later on each lower row.
+        let row = KEY_ROWS.iter().rposition(|&start| led >= start).unwrap_or(0);
+        let (start, end) = (KEY_ROWS[row], KEY_ROWS.get(row + 1).copied().unwrap_or(KEY_COUNT));
+        let across = (led - start) as f32 / (end - start).max(1) as f32;
+        let pos = across * 21.0 / self.ripple_length.max(1.0) * 0.5 + row as f32 * 0.08;
+        dim(self.wave(t, seconds, pos), self.keyboard_brightness)
     }
 }
+
+fn dim(c: [f32; 3], brightness: f32) -> [u8; 3] {
+    c.map(|v| (v * brightness).clamp(0.0, 255.0) as u8)
+}
+
+// Keychron Q6 HE (ANSI) LED order as OpenRGB reports it: six rows, left to right.
+const KEY_COUNT: usize = 108;
+const KEY_ROWS: [usize; 6] = [0, 20, 41, 62, 78, 95];
+/// Esc, Enter, Up, Left, Down, Right.
+const KEYS_RED: [usize; 6] = [0, 74, 90, 103, 104, 105];
+/// F5-F8, the three keys by the knob, `, Backspace, Ins/Home/PgUp, Tab, \, Del/End/PgDn,
+/// Caps Lock, both Shifts and the bottom-row modifiers.
+const KEYS_BLACK: [usize; 24] = [
+    5, 6, 7, 8, 13, 14, 15, 20, 33, 34, 35, 36, 41, 54, 55, 56, 57, 62, 78, 89, 95, 96, 97, 99,
+];
+const KEYS_BLACK_MORE: [usize; 3] = [100, 101, 102];
+/// F13, F14, F15: the keys that select profiles 1, 2 and 3.
+const KEYS_PROFILE: [usize; 3] = [16, 17, 18];
+/// W, A, S, D.
+const KEYS_STICK: [usize; 4] = [43, 63, 64, 65];
+const KEYBOARD_NAME_FILTER: &str = "Keychron";
 
 fn config_path() -> std::path::PathBuf {
     std::env::current_exe().map(|p| p.with_extension("conf")).unwrap_or_else(|_| "water-temp-rgb.conf".into())
@@ -190,7 +301,13 @@ extern "system" {
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
     fn ReleaseMutex(handle: Handle) -> i32;
     fn AttachConsole(pid: u32) -> i32;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void,
+                   disposition: u32, flags: u32, template: Handle) -> Handle;
+    fn WriteFile(file: Handle, data: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
+    fn ReadFile(file: Handle, data: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
 }
+
 
 type OpenFn = unsafe extern "system" fn(*mut Handle) -> i32;
 type LoadFn = unsafe extern "system" fn(Handle, *const u8, usize) -> i32;
@@ -383,11 +500,87 @@ impl Sensor {
     }
 }
 
+// ---------------------------------------------------------------- keyboard profile
+/// Active keyboard profile as last reported by the keyboard: 1-3, or 0 when unknown.
+static PROFILE: AtomicU8 = AtomicU8::new(0);
+/// Windows device path of the keyboard's raw HID interface, learned from OpenRGB.
+static KEYBOARD_PATH: Mutex<String> = Mutex::new(String::new());
+
+/// The keyboard's current lighting effect number, or 255 when unknown.
+static EFFECT: AtomicU8 = AtomicU8::new(255);
+
+/// Sends a read-only request over the keyboard's raw HID handle and returns the 32-byte
+/// reply that echoes it.
+fn query(file: Handle, request: &[u8]) -> Option<[u8; 32]> {
+    let mut out = [0u8; 33]; // report id 0, then 32 bytes
+    out[1..=request.len()].copy_from_slice(request);
+    let mut n = 0u32;
+    // SAFETY: `file` is an open handle and both buffers outlive the calls.
+    unsafe {
+        if WriteFile(file, out.as_ptr(), 33, &mut n, std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        // The keyboard also acknowledges every lighting packet on this interface, so many
+        // unrelated reports are queued ahead of ours.
+        for _ in 0..512 {
+            let mut reply = [0u8; 33];
+            if ReadFile(file, reply.as_mut_ptr(), 33, &mut n, std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            if n == 33 && reply[1..=request.len()] == *request {
+                return reply[1..].try_into().ok();
+            }
+        }
+    }
+    None
+}
+
+/// Active profile, 1-3. Keychron's firmware answers `A9 10` with the 0-based index in
+/// byte 2 and the profile count in byte 3.
+fn query_profile(file: Handle) -> Option<u8> {
+    let r = query(file, &[0xA9, 0x10])?;
+    (r[2] < 3 && r[3] == 3).then_some(r[2] + 1)
+}
+
+/// Current lighting effect number (VIA: get value, RGB matrix channel, effect).
+fn query_effect(file: Handle) -> Option<u8> {
+    Some(query(file, &[0x08, 0x03, 0x02])?[3])
+}
+
+/// Background thread: keeps `PROFILE` current. Read-only; never changes keyboard settings.
+fn watch_profile() {
+    loop {
+        let path = KEYBOARD_PATH.lock().map(|p| p.clone()).unwrap_or_default();
+        if !path.is_empty() {
+            // SAFETY: NUL-terminated path; the handle is checked and closed below.
+            let file = unsafe {
+                // read + write access, shared with other programs, open existing
+                CreateFileW(wide(&path).as_ptr(), 0xC000_0000, 3, std::ptr::null(), 3, 0, std::ptr::null_mut())
+            };
+            if !file.is_null() && file as isize != -1 {
+                while let (Some(profile), Some(effect)) = (query_profile(file), query_effect(file)) {
+                    PROFILE.store(profile, Ordering::Relaxed);
+                    EFFECT.store(effect, Ordering::Relaxed);
+                    sleep(Duration::from_millis(250));
+                }
+                // SAFETY: `file` is the handle opened above.
+                unsafe { CloseHandle(file) };
+            }
+            PROFILE.store(0, Ordering::Relaxed);
+            EFFECT.store(255, Ordering::Relaxed);
+        }
+        sleep(POLL);
+    }
+}
+
 // ---------------------------------------------------------------- OpenRGB client
 struct Lights {
     stream: TcpStream,
-    /// (device index, LED count)
-    devices: Vec<(u32, u16)>,
+    /// (device index, LED count, is the keyboard)
+    devices: Vec<(u32, u16, bool)>,
+    /// When direct mode was last requested, and the effect number the keyboard then showed.
+    asserted: Instant,
+    direct_effect: Option<u8>,
 }
 
 fn send(s: &mut TcpStream, device: u32, id: u32, payload: &[u8]) -> std::io::Result<()> {
@@ -436,14 +629,15 @@ impl<'a> Cur<'a> {
     }
 }
 
-/// Returns (name, LED count) from a controller description.
-fn parse_controller(blob: &[u8]) -> Option<(String, u16)> {
+/// Returns (name, location, LED count) from a controller description.
+fn parse_controller(blob: &[u8]) -> Option<(String, String, u16)> {
     let mut c = Cur(blob);
     c.take(8)?; // data size, device type
     let name = c.string()?;
-    for _ in 0..4 {
-        c.string()?; // description, version, serial, location
+    for _ in 0..3 {
+        c.string()?; // description, version, serial
     }
+    let location = c.string()?;
     let modes = c.u16()?;
     c.take(4)?; // active mode
     for _ in 0..modes {
@@ -459,11 +653,11 @@ fn parse_controller(blob: &[u8]) -> Option<(String, u16)> {
         let matrix = c.u16()? as usize;
         c.take(matrix)?;
     }
-    Some((name, c.u16()?))
+    Some((name, location, c.u16()?))
 }
 
 impl Lights {
-    fn connect() -> std::io::Result<Lights> {
+    fn connect(with_keyboard: bool) -> std::io::Result<Lights> {
         let mut s = TcpStream::connect(OPENRGB_ADDR)?;
         s.set_read_timeout(Some(Duration::from_secs(3)))?;
         s.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -474,30 +668,63 @@ impl Lights {
         let mut devices = Vec::new();
         for i in 0..count.min(64) {
             send(&mut s, i, 1, &[])?; // controller data
-            if let Some((name, leds)) = parse_controller(&reply(&mut s, 1)?) {
-                if name.contains(DEVICE_NAME_FILTER) && leds > 0 {
+            if let Some((name, location, leds)) = parse_controller(&reply(&mut s, 1)?) {
+                let keyboard = name.contains(KEYBOARD_NAME_FILTER) && leds as usize == KEY_COUNT;
+                if (name.contains(DEVICE_NAME_FILTER) || (keyboard && with_keyboard)) && leds > 0 {
                     send(&mut s, i, 1100, &[])?; // switch to direct ("custom") mode
-                    devices.push((i, leds));
+                    devices.push((i, leds, keyboard));
+                    if let (true, Some(path), Ok(mut slot)) =
+                        (keyboard, location.strip_prefix("HID: "), KEYBOARD_PATH.lock())
+                    {
+                        *slot = path.to_string();
+                    }
                 }
             }
         }
         if devices.is_empty() {
             return Err(std::io::Error::other("no matching RGB device in OpenRGB"));
         }
-        Ok(Lights { stream: s, devices })
+        Ok(Lights { stream: s, devices, asserted: Instant::now(), direct_effect: None })
     }
 
     /// Sends one animation frame for water temperature `t`.
     fn frame(&mut self, config: &Config, t: f32, seconds: f32) -> std::io::Result<()> {
-        for (stick, &(device, leds)) in self.devices.iter().enumerate() {
+        let profile = match config.profile {
+            -1 => PROFILE.load(Ordering::Relaxed),
+            forced => forced as u8,
+        };
+        // The keyboard's firmware drops back to its own saved effect after a profile switch.
+        // Notice that and ask for direct mode again.
+        let effect = EFFECT.load(Ordering::Relaxed);
+        if effect != 255 && self.asserted.elapsed() > Duration::from_secs(1) {
+            match self.direct_effect {
+                None => self.direct_effect = Some(effect),
+                Some(direct) if direct != effect => {
+                    for &(device, _, keyboard) in &self.devices {
+                        if keyboard {
+                            send(&mut self.stream, device, 1100, &[])?;
+                        }
+                    }
+                    self.asserted = Instant::now();
+                }
+                Some(_) => {}
+            }
+        }
+        let mut stick = 0;
+        for &(device, leds, keyboard) in &self.devices {
             let mut p = Vec::with_capacity(6 + leds as usize * 4);
             p.extend_from_slice(&(6 + leds as u32 * 4).to_le_bytes());
             p.extend_from_slice(&leds.to_le_bytes());
             for led in 0..leds as usize {
-                let [r, g, b] = config.ripple(t, seconds, led, stick);
+                let [r, g, b] = if keyboard {
+                    config.key(t, seconds, led, profile)
+                } else {
+                    config.ripple(t, seconds, led, stick)
+                };
                 p.extend_from_slice(&[r, g, b, 0]);
             }
             send(&mut self.stream, device, 1050, &p)?; // update LEDs
+            stick += usize::from(!keyboard);
         }
         Ok(())
     }
@@ -506,6 +733,10 @@ impl Lights {
 // ---------------------------------------------------------------- main
 /// Prints to the console we were started from (this is a windowless program).
 fn say(msg: &str) {
+    // When output is piped or redirected, plain stdout works; otherwise this fails quietly.
+    if writeln!(std::io::stdout(), "{msg}").is_ok() && std::io::stdout().flush().is_ok() {
+        return;
+    }
     // SAFETY: AttachConsole takes no pointers; u32::MAX means "parent process".
     unsafe { AttachConsole(u32::MAX) };
     if let Ok(mut con) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
@@ -529,6 +760,22 @@ fn main() {
             Ok(text) => say(&text),
             Err(e) => say(&format!("error: {e}")),
         }
+        return;
+    }
+    if args.iter().any(|a| a == "--profile") {
+        let found = Lights::connect(true).map_err(|e| e.to_string());
+        let path = KEYBOARD_PATH.lock().map(|p| p.clone()).unwrap_or_default();
+        // SAFETY: NUL-terminated path; the result is checked inside query_profile's calls.
+        let file = unsafe {
+            CreateFileW(wide(&path).as_ptr(), 0xC000_0000, 3, std::ptr::null(), 3, 0, std::ptr::null_mut())
+        };
+        say(&format!(
+            "OpenRGB: {}\nkeyboard path: {path}\nopened: {}\nprofile: {:?}\neffect: {:?}",
+            found.map(|l| format!("{} device(s)", l.devices.len())).unwrap_or_else(|e| e),
+            !file.is_null() && file as isize != -1,
+            query_profile(file),
+            query_effect(file),
+        ));
         return;
     }
     if args.iter().any(|a| a == "--once") {
@@ -557,6 +804,7 @@ fn main() {
     if let Some(w) = warnings.into_iter().next() {
         fail(w);
     }
+    std::thread::spawn(watch_profile);
     let started = Instant::now();
     let mut next_poll = started;
     let mut next_connect = started;
@@ -567,6 +815,9 @@ fn main() {
             next_poll = now + if demo { Duration::from_millis(300) } else { POLL };
             if modified(&path) != config_time {
                 let (new, warnings) = Config::load(&path);
+                if new.keyboard != config.keyboard {
+                    lights = None; // device list changes
+                }
                 config = new;
                 config_time = modified(&path);
                 if let Some(w) = warnings.into_iter().next() {
@@ -599,7 +850,7 @@ fn main() {
 
         if let Some(t) = smoothed {
             if lights.is_none() && now >= next_connect {
-                match Lights::connect() {
+                match Lights::connect(config.keyboard) {
                     Ok(l) => lights = Some(l),
                     Err(e) => {
                         fail(format!("OpenRGB: {e}"));

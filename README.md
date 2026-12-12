@@ -38,6 +38,27 @@ seconds of a save, so no restart or rebuild is needed.
 
 Lines that cannot be read are ignored and reported in `water-temp-rgb.log`.
 
+## Keyboard (Keychron Q6 HE)
+
+With `keyboard = 1` the program also lights a Keychron Q6 HE through OpenRGB, in zones chosen
+for a keycap set with white alphanumerics and numpad, black modifiers and red Esc, Enter and
+arrows:
+
+| Keys | Lighting |
+|---|---|
+| White keys | Water colour with the ripple |
+| Black keys | Water colour, dim and flat |
+| Esc, Enter, arrows | Steady `accent` colour; they pulse red above the `overheat` temperature |
+| F13 / F14 / F15 | The one for the active analog profile is lit in the `marker` colour |
+| W, A, S, D | `stick` colour with a slow pulse while profile 3 (joystick) is active |
+| Num Lock | Left to the keyboard's own indicator |
+
+The active profile is read from the keyboard over its raw HID interface with Keychron's
+read-only "profiles info" request (`A9 10`), four times a second, so the marker follows the
+profile keys with no firmware change. The firmware reloads its saved effect after a profile
+switch; the program notices that (VIA "get RGB effect") and asks OpenRGB for direct mode again.
+The zone key lists are constants in `src/main.rs` (`KEYS_RED`, `KEYS_BLACK`, ...).
+
 ## Other boards
 
 Hardware settings are compiled in, because the program runs as administrator and the config
@@ -58,6 +79,7 @@ before trusting a value.
 water-temp-rgb            run in the background (no window)
 water-temp-rgb --once     print the temperature and colour once
 water-temp-rgb --demo     sweep 32-52 C without reading the sensor
+water-temp-rgb --profile  print the keyboard profile and lighting effect (diagnostics)
 water-temp-rgb --probe    print the chip's setup registers and raw readings (diagnostics)
 ```
 

@@ -17,6 +17,25 @@ ripple_period = 5
 # Wavelength in LEDs (a stick has 10).
 ripple_length = 10
 
+# Keyboard (Keychron Q6 HE). keyboard = 0 leaves the keyboard alone.
+keyboard = 1
+# Brightness of the white keys (water colour with ripple) and of the black keys (flat, dim).
+keyboard_brightness = 0.35
+keyboard_black_brightness = 0.12
+# Red keys (Esc, Enter, arrows): steady colour and brightness, so the caps stay red.
+accent = 255, 140, 60
+accent_brightness = 0.5
+# Water temperature at which the red keys start pulsing red.
+overheat = 47
+# Active-profile marker (the F13/F14/F15 key): colour and brightness.
+marker = 255, 255, 255
+marker_brightness = 0.8
+# Colour of W, A, S, D while the joystick profile is active.
+stick = 150, 0, 255
+# Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
+# 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
+profile = -1
+
 # Colour scale: stop = temperature C, red, green, blue (0-255). At least two, coldest first.
 # Colours blend smoothly between stops.
 stop = 34, 0, 60, 255
