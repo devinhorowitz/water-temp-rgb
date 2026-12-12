@@ -29,6 +29,16 @@ const BRIGHTNESS: f32 = 0.6;
 /// Smoothing factor per poll; lower drifts more gently.
 const ALPHA: f32 = 0.15;
 const POLL: Duration = Duration::from_secs(3);
+/// Ripple: a slow wave travelling along each DIMM. Set both depths to 0.0 for a flat colour.
+const FRAME: Duration = Duration::from_millis(100);
+/// Brightness swing as a fraction of BRIGHTNESS.
+const RIPPLE_DEPTH: f32 = 0.25;
+/// Colour swing along the temperature scale, in degrees C.
+const RIPPLE_HUE: f32 = 1.5;
+/// Seconds for one brightness wave to pass a LED; the colour wave is slower.
+const RIPPLE_PERIOD: f32 = 5.0;
+/// Wavelength in LEDs (a DIMM has 10).
+const RIPPLE_LENGTH: f32 = 10.0;
 /// AUXTIN3 on the ASUS ROG STRIX X870-I GAMING WIFI = the T_Sensor header.
 const T_SENSOR_REG: u16 = 0x495;
 const NUVOTON_CHIP_ID: u64 = 0xD8;
@@ -53,6 +63,16 @@ fn colour(t: f32) -> [u8; 3] {
         }
     }
     c.map(|v| (v * BRIGHTNESS) as u8)
+}
+
+/// Colour of one LED at `seconds` into the ripple. `led` counts along the stick, `stick` across.
+fn ripple(t: f32, seconds: f32, led: usize, stick: usize) -> [u8; 3] {
+    let tau = std::f32::consts::TAU;
+    let pos = led as f32 / RIPPLE_LENGTH + stick as f32 * 0.25;
+    let bright = (tau * (seconds / RIPPLE_PERIOD - pos)).sin();
+    let hue = (tau * (seconds / (RIPPLE_PERIOD * 1.6) + pos * 0.7)).sin();
+    let gain = 1.0 + RIPPLE_DEPTH * bright;
+    colour(t + RIPPLE_HUE * hue).map(|v| (v as f32 * gain).min(255.0) as u8)
 }
 
 // ---------------------------------------------------------------- Windows FFI
@@ -363,12 +383,14 @@ impl Lights {
         Ok(Lights { stream: s, devices })
     }
 
-    fn set(&mut self, [r, g, b]: [u8; 3]) -> std::io::Result<()> {
-        for &(device, leds) in &self.devices {
+    /// Sends one animation frame for water temperature `t`.
+    fn frame(&mut self, t: f32, seconds: f32) -> std::io::Result<()> {
+        for (stick, &(device, leds)) in self.devices.iter().enumerate() {
             let mut p = Vec::with_capacity(6 + leds as usize * 4);
             p.extend_from_slice(&(6 + leds as u32 * 4).to_le_bytes());
             p.extend_from_slice(&leds.to_le_bytes());
-            for _ in 0..leds {
+            for led in 0..leds as usize {
+                let [r, g, b] = ripple(t, seconds, led, stick);
                 p.extend_from_slice(&[r, g, b, 0]);
             }
             send(&mut self.stream, device, 1050, &p)?; // update LEDs
@@ -417,7 +439,6 @@ fn main() {
     let mut sensor = None;
     let mut lights: Option<Lights> = None;
     let mut smoothed: Option<f32> = None;
-    let mut sent: Option<([u8; 3], Instant)> = None;
     let mut sweep = 32.0f32;
     let mut last_error = String::new();
     let mut fail = |e: String| {
@@ -426,53 +447,56 @@ fn main() {
             last_error = e;
         }
     };
+    let started = Instant::now();
+    let mut next_poll = started;
+    let mut next_connect = started;
 
     loop {
-        let reading = if demo {
-            sweep = if sweep < 52.0 { sweep + 0.5 } else { 32.0 };
-            Some(sweep)
-        } else {
-            if sensor.is_none() {
-                match Sensor::open() {
-                    Ok(s) => sensor = Some(s),
-                    Err(e) => fail(e),
+        let now = Instant::now();
+        if now >= next_poll {
+            next_poll = now + if demo { Duration::from_millis(300) } else { POLL };
+            let reading = if demo {
+                sweep = if sweep < 52.0 { sweep + 0.5 } else { 32.0 };
+                Some(sweep)
+            } else {
+                if sensor.is_none() {
+                    match Sensor::open() {
+                        Ok(s) => sensor = Some(s),
+                        Err(e) => fail(e),
+                    }
                 }
-            }
-            match sensor.as_mut().map(Sensor::read) {
-                Some(Ok(t)) => t,
-                Some(Err(e)) => {
-                    fail(e);
-                    None
+                match sensor.as_mut().map(Sensor::read) {
+                    Some(Ok(t)) => t,
+                    Some(Err(e)) => {
+                        fail(e);
+                        None
+                    }
+                    None => None,
                 }
-                None => None,
+            };
+            if let Some(t) = reading {
+                smoothed = Some(smoothed.map_or(t, |old| old + ALPHA * (t - old)));
             }
-        };
+        }
 
-        if let Some(t) = reading {
-            let s = smoothed.map_or(t, |old| old + ALPHA * (t - old));
-            smoothed = Some(s);
-            let rgb = colour(s);
-            // Resend only on change, plus a refresh once a minute in case something else set the LEDs.
-            let stale = sent.map_or(true, |(c, at)| c != rgb || at.elapsed() > Duration::from_secs(60));
-            if stale {
-                if lights.is_none() {
-                    match Lights::connect() {
-                        Ok(l) => lights = Some(l),
-                        Err(e) => fail(format!("OpenRGB: {e}")),
+        if let Some(t) = smoothed {
+            if lights.is_none() && now >= next_connect {
+                match Lights::connect() {
+                    Ok(l) => lights = Some(l),
+                    Err(e) => {
+                        fail(format!("OpenRGB: {e}"));
+                        next_connect = now + POLL;
                     }
                 }
-                if let Some(l) = lights.as_mut() {
-                    match l.set(rgb) {
-                        Ok(()) => sent = Some((rgb, Instant::now())),
-                        Err(e) => {
-                            fail(format!("OpenRGB: {e}"));
-                            lights = None; // reconnect next round
-                            sent = None;
-                        }
-                    }
+            }
+            if let Some(l) = lights.as_mut() {
+                if let Err(e) = l.frame(t, started.elapsed().as_secs_f32()) {
+                    fail(format!("OpenRGB: {e}"));
+                    lights = None; // reconnect after a pause
+                    next_connect = now + POLL;
                 }
             }
         }
-        sleep(if demo { Duration::from_millis(300) } else { POLL });
+        sleep(FRAME);
     }
 }

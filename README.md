@@ -11,7 +11,9 @@ A single small Windows binary (about 300 KB, no dependencies beyond the Rust sta
   (the `T_Sensor` header) through the [PawnIO](https://pawnio.eu) driver and its `LpcIO` module.
   No monitoring application needs to be running.
 - **Lights**: sends a colour to [OpenRGB](https://openrgb.org)'s SDK server over TCP.
-- The colour is smoothed, so it drifts instead of flickering, and is only resent when it changes.
+- The temperature is smoothed, so the colour drifts instead of flickering.
+- A slow ripple (brightness and a slight colour shift) travels along each stick for some
+  visual interest. Set `RIPPLE_DEPTH` and `RIPPLE_HUE` to `0.0` for a flat colour.
 
 ## Requirements
 
@@ -30,6 +32,7 @@ The settings are constants at the top of `src/main.rs`:
 | `NUVOTON_CHIP_ID` | Super I/O chip ID (`0xD8`) |
 | `DEVICE_NAME_FILTER` | OpenRGB devices to colour (`"Vengeance"`) |
 | `STOPS`, `BRIGHTNESS`, `ALPHA`, `POLL` | Colour scale, brightness, smoothing, poll interval |
+| `RIPPLE_DEPTH`, `RIPPLE_HUE`, `RIPPLE_PERIOD`, `RIPPLE_LENGTH`, `FRAME` | Ripple strength, speed, wavelength, frame interval |
 
 The register differs between boards. Compare candidate registers against a monitoring tool
 before trusting a value.
