@@ -1,0 +1,27 @@
+# water-temp-rgb settings. Saved changes apply within a few seconds; no restart needed.
+# Lines starting with # are comments. Delete this file to get the defaults back.
+
+# Overall LED brightness, 0.0 to 1.0.
+brightness = 0.6
+
+# How quickly the colour follows the water temperature, 0.01 (very slow) to 1.0 (instant).
+smoothing = 0.15
+
+# Ripple: a slow wave travelling along each stick. Set depth and hue to 0 for a flat colour.
+# Brightness swing, as a fraction of brightness (0 to 0.9).
+ripple_depth = 0.25
+# Colour swing along the temperature scale, in degrees C.
+ripple_hue = 1.5
+# Seconds for one wave to pass a LED.
+ripple_period = 5
+# Wavelength in LEDs (a stick has 10).
+ripple_length = 10
+
+# Colour scale: stop = temperature C, red, green, blue (0-255). At least two, coldest first.
+# Colours blend smoothly between stops.
+stop = 34, 0, 60, 255
+stop = 38, 0, 200, 200
+stop = 41, 0, 220, 60
+stop = 44, 230, 200, 0
+stop = 47, 255, 100, 0
+stop = 50, 255, 0, 0

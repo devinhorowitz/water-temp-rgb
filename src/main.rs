@@ -16,29 +16,39 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- settings
-/// Temperature (C) -> RGB stops, blended linearly: blue, cyan, green, yellow, orange, red.
-const STOPS: [(f32, [f32; 3]); 6] = [
-    (34.0, [0.0, 60.0, 255.0]),
-    (38.0, [0.0, 200.0, 200.0]),
-    (41.0, [0.0, 220.0, 60.0]),
-    (44.0, [230.0, 200.0, 0.0]),
-    (47.0, [255.0, 100.0, 0.0]),
-    (50.0, [255.0, 0.0, 0.0]),
-];
-const BRIGHTNESS: f32 = 0.6;
-/// Smoothing factor per poll; lower drifts more gently.
-const ALPHA: f32 = 0.15;
+/// Written next to the executable (as water-temp-rgb.conf) when no config file exists.
+/// It is also the source of the built-in defaults.
+const DEFAULT_CONFIG: &str = "\
+# water-temp-rgb settings. Saved changes apply within a few seconds; no restart needed.
+# Lines starting with # are comments. Delete this file to get the defaults back.
+
+# Overall LED brightness, 0.0 to 1.0.
+brightness = 0.6
+
+# How quickly the colour follows the water temperature, 0.01 (very slow) to 1.0 (instant).
+smoothing = 0.15
+
+# Ripple: a slow wave travelling along each stick. Set depth and hue to 0 for a flat colour.
+# Brightness swing, as a fraction of brightness (0 to 0.9).
+ripple_depth = 0.25
+# Colour swing along the temperature scale, in degrees C.
+ripple_hue = 1.5
+# Seconds for one wave to pass a LED.
+ripple_period = 5
+# Wavelength in LEDs (a stick has 10).
+ripple_length = 10
+
+# Colour scale: stop = temperature C, red, green, blue (0-255). At least two, coldest first.
+# Colours blend smoothly between stops.
+stop = 34, 0, 60, 255
+stop = 38, 0, 200, 200
+stop = 41, 0, 220, 60
+stop = 44, 230, 200, 0
+stop = 47, 255, 100, 0
+stop = 50, 255, 0, 0
+";
 const POLL: Duration = Duration::from_secs(3);
-/// Ripple: a slow wave travelling along each DIMM. Set both depths to 0.0 for a flat colour.
 const FRAME: Duration = Duration::from_millis(100);
-/// Brightness swing as a fraction of BRIGHTNESS.
-const RIPPLE_DEPTH: f32 = 0.25;
-/// Colour swing along the temperature scale, in degrees C.
-const RIPPLE_HUE: f32 = 1.5;
-/// Seconds for one brightness wave to pass a LED; the colour wave is slower.
-const RIPPLE_PERIOD: f32 = 5.0;
-/// Wavelength in LEDs (a DIMM has 10).
-const RIPPLE_LENGTH: f32 = 10.0;
 /// AUXTIN3 on the ASUS ROG STRIX X870-I GAMING WIFI = the T_Sensor header.
 const T_SENSOR_REG: u16 = 0x495;
 const NUVOTON_CHIP_ID: u64 = 0xD8;
@@ -52,27 +62,121 @@ const LPCIO_MODULE: &str = r"C:\Program Files\OpenRGB\LpcIO.bin";
 /// Mutex other monitoring tools (HWiNFO, LibreHardwareMonitor, ...) use for this bus.
 const ISA_MUTEX: &str = r"Global\Access_ISABUS.HTP.Method";
 
-fn colour(t: f32) -> [u8; 3] {
-    let mut c = if t <= STOPS[0].0 { STOPS[0].1 } else { STOPS[STOPS.len() - 1].1 };
-    for pair in STOPS.windows(2) {
-        let ((t0, c0), (t1, c1)) = (pair[0], pair[1]);
-        if t >= t0 && t <= t1 {
-            let f = (t - t0) / (t1 - t0);
-            c = [0, 1, 2].map(|i| c0[i] + (c1[i] - c0[i]) * f);
-            break;
-        }
-    }
-    c.map(|v| (v * BRIGHTNESS) as u8)
+/// The look settings, loaded from the config file.
+#[derive(Clone)]
+struct Config {
+    brightness: f32,
+    smoothing: f32,
+    ripple_depth: f32,
+    ripple_hue: f32,
+    ripple_period: f32,
+    ripple_length: f32,
+    /// Temperature (C) -> RGB, in rising temperature order.
+    stops: Vec<(f32, [f32; 3])>,
 }
 
-/// Colour of one LED at `seconds` into the ripple. `led` counts along the stick, `stick` across.
-fn ripple(t: f32, seconds: f32, led: usize, stick: usize) -> [u8; 3] {
-    let tau = std::f32::consts::TAU;
-    let pos = led as f32 / RIPPLE_LENGTH + stick as f32 * 0.25;
-    let bright = (tau * (seconds / RIPPLE_PERIOD - pos)).sin();
-    let hue = (tau * (seconds / (RIPPLE_PERIOD * 1.6) + pos * 0.7)).sin();
-    let gain = 1.0 + RIPPLE_DEPTH * bright;
-    colour(t + RIPPLE_HUE * hue).map(|v| (v as f32 * gain).min(255.0) as u8)
+impl Config {
+    fn defaults() -> Config {
+        let mut c = Config {
+            brightness: 0.0,
+            smoothing: 1.0,
+            ripple_depth: 0.0,
+            ripple_hue: 0.0,
+            ripple_period: 1.0,
+            ripple_length: 1.0,
+            stops: Vec::new(),
+        };
+        c.apply(DEFAULT_CONFIG);
+        c
+    }
+
+    /// Applies `key = value` lines on top of the current values. Returns what was ignored.
+    fn apply(&mut self, text: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut stops = Vec::new();
+        for (n, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parsed = line.split_once('=').and_then(|(key, value)| {
+                let numbers: Option<Vec<f32>> = value
+                    .split(',')
+                    .map(|x| x.trim().parse::<f32>().ok().filter(|f| f.is_finite()))
+                    .collect();
+                Some((key.trim().to_ascii_lowercase(), numbers?))
+            });
+            let ok = match parsed.as_ref().map(|(k, v)| (k.as_str(), v.as_slice())) {
+                Some(("brightness", [v])) => { self.brightness = v.clamp(0.0, 1.0); true }
+                Some(("smoothing", [v])) => { self.smoothing = v.clamp(0.01, 1.0); true }
+                Some(("ripple_depth", [v])) => { self.ripple_depth = v.clamp(0.0, 0.9); true }
+                Some(("ripple_hue", [v])) => { self.ripple_hue = v.clamp(0.0, 10.0); true }
+                Some(("ripple_period", [v])) => { self.ripple_period = v.clamp(0.5, 600.0); true }
+                Some(("ripple_length", [v])) => { self.ripple_length = v.clamp(1.0, 1000.0); true }
+                Some(("stop", [t, r, g, b])) => {
+                    stops.push((*t, [*r, *g, *b].map(|c| c.clamp(0.0, 255.0))));
+                    true
+                }
+                _ => false,
+            };
+            if !ok {
+                warnings.push(format!("config line {} ignored: {line}", n + 1));
+            }
+        }
+        if !stops.is_empty() {
+            if stops.len() >= 2 && stops.windows(2).all(|w| w[0].0 < w[1].0) {
+                self.stops = stops;
+            } else {
+                warnings.push("config: need at least two stops, coldest first; colour scale unchanged".into());
+            }
+        }
+        warnings
+    }
+
+    /// Loads the file, creating it with the defaults when missing.
+    fn load(path: &std::path::Path) -> (Config, Vec<String>) {
+        let mut config = Config::defaults();
+        if !path.exists() {
+            let _ = std::fs::write(path, DEFAULT_CONFIG);
+        }
+        let warnings = match std::fs::read_to_string(path) {
+            Ok(text) => config.apply(&text),
+            Err(e) => vec![format!("config: {e}")],
+        };
+        (config, warnings)
+    }
+
+    fn colour(&self, t: f32) -> [u8; 3] {
+        let stops = &self.stops;
+        let mut c = if t <= stops[0].0 { stops[0].1 } else { stops[stops.len() - 1].1 };
+        for pair in stops.windows(2) {
+            let ((t0, c0), (t1, c1)) = (pair[0], pair[1]);
+            if t >= t0 && t <= t1 {
+                let f = (t - t0) / (t1 - t0);
+                c = [0, 1, 2].map(|i| c0[i] + (c1[i] - c0[i]) * f);
+                break;
+            }
+        }
+        c.map(|v| (v * self.brightness) as u8)
+    }
+
+    /// Colour of one LED at `seconds` into the ripple. `led` counts along the stick, `stick` across.
+    fn ripple(&self, t: f32, seconds: f32, led: usize, stick: usize) -> [u8; 3] {
+        let tau = std::f32::consts::TAU;
+        let pos = led as f32 / self.ripple_length + stick as f32 * 0.25;
+        let bright = (tau * (seconds / self.ripple_period - pos)).sin();
+        let hue = (tau * (seconds / (self.ripple_period * 1.6) + pos * 0.7)).sin();
+        let gain = 1.0 + self.ripple_depth * bright;
+        self.colour(t + self.ripple_hue * hue).map(|v| (v as f32 * gain).min(255.0) as u8)
+    }
+}
+
+fn config_path() -> std::path::PathBuf {
+    std::env::current_exe().map(|p| p.with_extension("conf")).unwrap_or_else(|_| "water-temp-rgb.conf".into())
+}
+
+fn modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 // ---------------------------------------------------------------- Windows FFI
@@ -384,13 +488,13 @@ impl Lights {
     }
 
     /// Sends one animation frame for water temperature `t`.
-    fn frame(&mut self, t: f32, seconds: f32) -> std::io::Result<()> {
+    fn frame(&mut self, config: &Config, t: f32, seconds: f32) -> std::io::Result<()> {
         for (stick, &(device, leds)) in self.devices.iter().enumerate() {
             let mut p = Vec::with_capacity(6 + leds as usize * 4);
             p.extend_from_slice(&(6 + leds as u32 * 4).to_le_bytes());
             p.extend_from_slice(&leds.to_le_bytes());
             for led in 0..leds as usize {
-                let [r, g, b] = ripple(t, seconds, led, stick);
+                let [r, g, b] = config.ripple(t, seconds, led, stick);
                 p.extend_from_slice(&[r, g, b, 0]);
             }
             send(&mut self.stream, device, 1050, &p)?; // update LEDs
@@ -429,7 +533,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--once") {
         match Sensor::open().and_then(|mut s| s.read()) {
-            Ok(Some(t)) => say(&format!("T_Sensor {t:.0} C  colour {:?}", colour(t))),
+            Ok(Some(t)) => say(&format!("T_Sensor {t:.0} C  colour {:?}", Config::load(&config_path()).0.colour(t))),
             Ok(None) => say("no reading"),
             Err(e) => say(&format!("error: {e}")),
         }
@@ -447,6 +551,12 @@ fn main() {
             last_error = e;
         }
     };
+    let path = config_path();
+    let (mut config, warnings) = Config::load(&path);
+    let mut config_time = modified(&path);
+    if let Some(w) = warnings.into_iter().next() {
+        fail(w);
+    }
     let started = Instant::now();
     let mut next_poll = started;
     let mut next_connect = started;
@@ -455,6 +565,14 @@ fn main() {
         let now = Instant::now();
         if now >= next_poll {
             next_poll = now + if demo { Duration::from_millis(300) } else { POLL };
+            if modified(&path) != config_time {
+                let (new, warnings) = Config::load(&path);
+                config = new;
+                config_time = modified(&path);
+                if let Some(w) = warnings.into_iter().next() {
+                    fail(w);
+                }
+            }
             let reading = if demo {
                 sweep = if sweep < 52.0 { sweep + 0.5 } else { 32.0 };
                 Some(sweep)
@@ -475,7 +593,7 @@ fn main() {
                 }
             };
             if let Some(t) = reading {
-                smoothed = Some(smoothed.map_or(t, |old| old + ALPHA * (t - old)));
+                smoothed = Some(smoothed.map_or(t, |old| old + config.smoothing * (t - old)));
             }
         }
 
@@ -490,7 +608,7 @@ fn main() {
                 }
             }
             if let Some(l) = lights.as_mut() {
-                if let Err(e) = l.frame(t, started.elapsed().as_secs_f32()) {
+                if let Err(e) = l.frame(&config, t, started.elapsed().as_secs_f32()) {
                     fail(format!("OpenRGB: {e}"));
                     lights = None; // reconnect after a pause
                     next_connect = now + POLL;
