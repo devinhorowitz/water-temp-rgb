@@ -32,6 +32,10 @@ marker = 255, 255, 255
 marker_brightness = 0.8
 # Colour of W, A, S, D while the joystick profile is active.
 stick = 150, 0, 255
+# 1 = W, A, S, D brighten with how far each key is pressed (joystick profile only); 0 = off.
+stick_reactive = 1
+# How strongly the keys around a pressed stick key take on its colour, 0 to 1 (0 = off).
+stick_glow = 0.7
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1
