@@ -32,6 +32,9 @@ const POLL: Duration = Duration::from_secs(3);
 /// AUXTIN3 on the ASUS ROG STRIX X870-I GAMING WIFI = the T_Sensor header.
 const T_SENSOR_REG: u16 = 0x495;
 const NUVOTON_CHIP_ID: u64 = 0xD8;
+/// Nuvoton global configuration register holding the hardware-monitor I/O space lock.
+const IO_SPACE_LOCK_REG: u64 = 0x28;
+const IO_SPACE_LOCK_BIT: u64 = 0x10;
 const DEVICE_NAME_FILTER: &str = "Vengeance";
 const OPENRGB_ADDR: &str = "127.0.0.1:6742";
 const PAWNIO_DLL: &str = r"C:\Program Files\PawnIO\PawnIOLib.dll";
@@ -163,6 +166,13 @@ impl Sensor {
                 if self.call(b"ioctl_superio_inb\0", &[0x20], true)? & 0xFF != NUVOTON_CHIP_ID {
                     return Ok(None);
                 }
+                // After a cold boot the firmware leaves the monitor's I/O space locked (bit 4 of
+                // global register 0x28) and every monitor register reads 0xFF. Monitoring tools
+                // clear this bit; do the same.
+                let options = self.call(b"ioctl_superio_inb\0", &[IO_SPACE_LOCK_REG], true)?;
+                if options & IO_SPACE_LOCK_BIT != 0 {
+                    self.call(b"ioctl_superio_outb\0", &[IO_SPACE_LOCK_REG, options & !IO_SPACE_LOCK_BIT], false)?;
+                }
                 self.call(b"ioctl_find_bars\0", &[], false)?;
                 self.call(b"ioctl_superio_outb\0", &[0x07, 0x0B], false)?; // hardware-monitor device
                 let base = self.call(b"ioctl_superio_inw\0", &[0x60], true)? as u16 & 0xFFF8;
@@ -176,20 +186,76 @@ impl Sensor {
         Err("Nuvoton hardware monitor not found".into())
     }
 
-    /// Reads the water temperature in degrees C. `None` means an implausible value.
-    fn read(&mut self) -> Result<Option<f32>, String> {
-        let raw = self.locked(|s| {
+    /// Diagnostic dump: configuration registers and a few raw monitor registers.
+    fn probe(&mut self) -> Result<String, String> {
+        self.locked(|s| {
+            let mut out = format!("base 0x{:04X}\n", s.base);
+            for (slot, port) in [(0u64, 0x2Eu16), (1, 0x4E)] {
+                s.call(b"ioctl_select_slot\0", &[slot], false)?;
+                s.outb(port, 0x87)?;
+                s.outb(port, 0x87)?;
+                let r = (|| -> Result<String, String> {
+                    let sio = |r: u64| s.call(b"ioctl_superio_inb\0", &[r], true).map(|v| v as u8);
+                    let id = sio(0x20)?;
+                    if id as u64 != NUVOTON_CHIP_ID {
+                        return Ok(format!("slot {slot}: chip id 0x{id:02X}\n"));
+                    }
+                    let (rev, r28, r2f) = (sio(0x21)?, sio(0x28)?, sio(0x2F)?);
+                    s.call(b"ioctl_superio_outb\0", &[0x07, 0x0B], false)?;
+                    Ok(format!(
+                        "slot {slot}: id 0x{id:02X} rev 0x{rev:02X} reg28 0x{r28:02X} reg2F 0x{r2f:02X} \
+                         LDN0B: act(30) 0x{:02X} base(60) 0x{:02X}{:02X} alt(64) 0x{:02X}{:02X}\n",
+                        sio(0x30)?, sio(0x60)?, sio(0x61)?, sio(0x64)?, sio(0x65)?
+                    ))
+                })();
+                s.outb(port, 0xAA)?;
+                out += &r?;
+            }
+            // Selecting a slot clears the module's allowed-port list, so detect again.
+            s.base = s.find_base()?;
             let (index, data) = (s.base + 5, s.base + 6);
-            s.outb(index, 0x4E)?; // bank select register
+            s.outb(index, 0x4E)?;
             let old_bank = s.inb(data)?;
-            s.outb(data, (T_SENSOR_REG >> 8) as u8)?;
-            s.outb(index, T_SENSOR_REG as u8)?;
-            let value = s.inb(data);
+            out += &format!("bank reg 0x{old_bank:02X}\n");
+            for reg in [0x027u16, 0x04F, 0x073, 0x409, 0x490, 0x491, 0x495, 0x4A2] {
+                s.outb(index, 0x4E)?;
+                s.outb(data, (reg >> 8) as u8)?;
+                s.outb(index, reg as u8)?;
+                out += &format!("reg 0x{reg:03X} = 0x{:02X}\n", s.inb(data)?);
+            }
             s.outb(index, 0x4E)?;
             s.outb(data, old_bank)?;
-            value
-        })?;
-        Ok((5..=95).contains(&raw).then_some(raw as f32))
+            Ok(out)
+        })
+    }
+
+    /// Reads the water temperature in degrees C.
+    fn read(&mut self) -> Result<Option<f32>, String> {
+        let mut raw = self.locked(|s| s.read_raw())?;
+        if raw == 0xFF {
+            // Locked again (for example after sleep): unlock and retry once.
+            raw = self.locked(|s| {
+                s.base = s.find_base()?;
+                s.read_raw()
+            })?;
+        }
+        if (5..=95).contains(&raw) {
+            Ok(Some(raw as f32))
+        } else {
+            Err(format!("sensor returned implausible value 0x{raw:02X}"))
+        }
+    }
+
+    fn read_raw(&mut self) -> Result<u8, String> {
+        let (index, data) = (self.base + 5, self.base + 6);
+        self.outb(index, 0x4E)?; // bank select register
+        let old_bank = self.inb(data)?;
+        self.outb(data, (T_SENSOR_REG >> 8) as u8)?;
+        self.outb(index, T_SENSOR_REG as u8)?;
+        let value = self.inb(data);
+        self.outb(index, 0x4E)?;
+        self.outb(data, old_bank)?;
+        value
     }
 }
 
@@ -332,10 +398,17 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|a| a == "--demo");
 
+    if args.iter().any(|a| a == "--probe") {
+        match Sensor::open().and_then(|mut s| s.probe()) {
+            Ok(text) => say(&text),
+            Err(e) => say(&format!("error: {e}")),
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--once") {
         match Sensor::open().and_then(|mut s| s.read()) {
             Ok(Some(t)) => say(&format!("T_Sensor {t:.0} C  colour {:?}", colour(t))),
-            Ok(None) => say("T_Sensor returned an implausible value"),
+            Ok(None) => say("no reading"),
             Err(e) => say(&format!("error: {e}")),
         }
         return;

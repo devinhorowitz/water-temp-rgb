@@ -40,6 +40,7 @@ before trusting a value.
 water-temp-rgb            run in the background (no window)
 water-temp-rgb --once     print the temperature and colour once
 water-temp-rgb --demo     sweep 32-52 C without reading the sensor
+water-temp-rgb --probe    print the chip's setup registers and raw readings (diagnostics)
 ```
 
 If something fails in the background, the last error is written to `water-temp-rgb.log`
@@ -56,7 +57,9 @@ cargo build --release
 
 The program reads a temperature register. To address it, it writes the chip's index and bank
 selectors (restoring the bank afterwards) and the standard Super I/O configuration-mode
-enter/exit bytes at start-up. It takes the `Access_ISABUS.HTP.Method` mutex that other
+enter/exit bytes at start-up. After a cold boot the firmware leaves the monitor's I/O space
+locked (bit 4 of Super I/O global register 0x28), and every monitor register reads 0xFF; the
+program clears that bit at start-up, as HWiNFO and LibreHardwareMonitor do. It takes the `Access_ISABUS.HTP.Method` mutex that other
 monitoring tools use, so it does not collide with them. It changes no fan or sensor settings.
 Use at your own risk.
 
