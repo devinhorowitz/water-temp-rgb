@@ -73,6 +73,15 @@ fan_alarm = 1
 # 1 = F16 toggles turbo cooling; while it is on the key pulses in the `turbo` colour.
 turbo_key = 1
 turbo = 255, 0, 0
+# Claude Code activity on the numpad ring (7 8 9 6 3 2 1 4): a light circles while any
+# session is working, the ring blinks when one is waiting for you, and it flashes once when
+# the last one finishes. Needs the hooks described in the README. 0 = off.
+claude = 1
+claude_colour = 255, 110, 0
+# With Num Lock off, numpad / * - each take one Claude session that is waiting for you or
+# has finished: the key glows (swelling if it is waiting), and a tap opens that session in
+# the Claude app. With Num Lock on the keys type as usual. 0 = off.
+claude_keys = 1
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1

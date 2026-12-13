@@ -96,6 +96,15 @@ fan_alarm = 1
 # 1 = F16 toggles turbo cooling; while it is on the key pulses in the `turbo` colour.
 turbo_key = 1
 turbo = 255, 0, 0
+# Claude Code activity on the numpad ring (7 8 9 6 3 2 1 4): a light circles while any
+# session is working, the ring blinks when one is waiting for you, and it flashes once when
+# the last one finishes. Needs the hooks described in the README. 0 = off.
+claude = 1
+claude_colour = 255, 110, 0
+# With Num Lock off, numpad / * - each take one Claude session that is waiting for you or
+# has finished: the key glows (swelling if it is waiting), and a tap opens that session in
+# the Claude app. With Num Lock on the keys type as usual. 0 = off.
+claude_keys = 1
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1
@@ -151,6 +160,9 @@ struct Config {
     marker_brightness: f32,
     stick: [f32; 3],
     flight: [f32; 3],
+    claude: bool,
+    claude_colour: [f32; 3],
+    claude_keys: bool,
     turbo_key: bool,
     fan_bar: bool,
     fan_alarm: bool,
@@ -193,6 +205,9 @@ impl Config {
             marker_brightness: 0.0,
             stick: [0.0; 3],
             flight: [0.0; 3],
+            claude: false,
+            claude_colour: [0.0; 3],
+            claude_keys: false,
             turbo_key: false,
             fan_bar: false,
             fan_alarm: false,
@@ -261,6 +276,9 @@ impl Config {
                 Some(("fan_bar_min", [v])) => { self.fan_bar_min = v.clamp(0.0, 100.0); true }
                 Some(("fan_bar_max", [v])) => { self.fan_bar_max = v.clamp(0.0, 100.0); true }
                 Some(("fan_bar_colour", [r, g, b])) => { self.fan_bar_colour = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
+                Some(("claude", [v])) => { self.claude = *v != 0.0; true }
+                Some(("claude_keys", [v])) => { self.claude_keys = *v != 0.0; true }
+                Some(("claude_colour", [r, g, b])) => { self.claude_colour = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("turbo_key", [v])) => { self.turbo_key = *v != 0.0; true }
                 Some(("turbo", [r, g, b])) => { self.turbo = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("flight", [r, g, b])) => { self.flight = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
@@ -381,7 +399,28 @@ impl Config {
             let target = dim(self.press, self.press_brightness);
             return [0, 1, 2].map(|c| (base[c] as f32 + (target[c] as f32 - base[c] as f32) * pressed.max(0.0)) as u8);
         }
-        let base = self.key_base(t, seconds, led, profile, depth);
+        let mut base = self.key_base(t, seconds, led, profile, depth);
+        if let (true, Some(place)) = (self.claude, KEYS_RING.iter().position(|&k| k == led)) {
+            // Each of the three looks has its own level that eases in and out, so the ring
+            // cross-fades with the key's usual colour and between looks.
+            let [working, waiting, done] = [0, 1, 2].map(|i| CLAUDE[i].load(Ordering::Relaxed) as f32 / 255.0);
+            // Working: a comet circles, easing in ahead of its head and trailing off behind.
+            let behind = (seconds * 5.0 - place as f32).rem_euclid(8.0);
+            let comet = if behind > 7.0 { behind - 7.0 } else { (1.0 - behind / 3.5).max(0.0) };
+            // Waiting for the user: the whole ring swells and fades.
+            let swell = 0.5 - 0.5 * (std::f32::consts::TAU * seconds * 0.9).cos();
+            let mix = (working * comet).max(waiting * swell).max(done);
+            let ring = dim(self.claude_colour, self.marker_brightness);
+            base = [0, 1, 2].map(|c| (base[c] as f32 + (ring[c] as f32 - base[c] as f32) * mix) as u8);
+        }
+        if let (true, Some(slot)) = (self.claude && self.claude_keys, KEYS_SLOT.iter().position(|&k| k == led)) {
+            let level = SLOT_LEVEL[slot].load(Ordering::Relaxed) as f32 / 255.0;
+            // A session waiting on the user swells; a finished one glows steadily.
+            let swell = 0.5 - 0.5 * (std::f32::consts::TAU * seconds * 0.9).cos();
+            let mix = level * if SLOT_KIND[slot].load(Ordering::Relaxed) == 2 { 0.25 + 0.75 * swell } else { 1.0 };
+            let glow = dim(self.claude_colour, self.marker_brightness);
+            base = [0, 1, 2].map(|c| (base[c] as f32 + (glow[c] as f32 - base[c] as f32) * mix) as u8);
+        }
         // In the analog profiles the analog keys show their depth instead.
         let analog = self.stick_reactive && analog_keys(profile).iter().any(|k| k.0 == led);
         if pressed <= 0.0 || analog {
@@ -502,6 +541,11 @@ fn dim(c: [f32; 3], brightness: f32) -> [u8; 3] {
 // Keychron Q6 HE (ANSI) LED order as OpenRGB reports it: six rows, left to right.
 const KEY_COUNT: usize = 108;
 const KEY_ROWS: [usize; 6] = [0, 20, 41, 62, 78, 95];
+/// The numpad keys around 5, clockwise from 7: 7 8 9 6 3 2 1 4.
+const KEYS_RING: [usize; 8] = [58, 59, 60, 77, 93, 92, 91, 75];
+/// Numpad / * -: one waiting or finished Claude session each.
+const KEYS_SLOT: [usize; 3] = [38, 39, 40];
+const SLOT_CODES: [u32; 3] = [0x6F, 0x6A, 0x6D];
 /// Esc, Enter, Up, Left, Down, Right.
 const KEYS_RED: [usize; 6] = [0, 74, 90, 103, 104, 105];
 /// F5-F8, the three keys by the knob, `, Backspace, Ins/Home/PgUp, Tab, \, Del/End/PgDn,
@@ -653,6 +697,21 @@ fn battery_power() -> Option<u8> {
 #[link(name = "user32")]
 extern "system" {
     fn GetAsyncKeyState(key: i32) -> i16;
+    fn GetKeyState(key: i32) -> i16;
+    fn RegisterHotKey(window: *mut c_void, id: i32, modifiers: u32, key: u32) -> i32;
+    fn UnregisterHotKey(window: *mut c_void, id: i32) -> i32;
+    fn PeekMessageW(msg: *mut Msg, window: *mut c_void, min: u32, max: u32, remove: u32) -> i32;
+}
+
+#[repr(C)]
+struct Msg {
+    window: *mut c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    point: [i32; 2],
+    private: u32,
 }
 
 
@@ -1074,6 +1133,230 @@ fn watch_profile() {
     }
 }
 
+// ---------------------------------------------------------------- Claude Code activity
+/// Levels (0-255) of the ring's three looks: working, waiting for the user, just finished.
+static CLAUDE: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
+
+/// Folder of one small state file per Claude Code session, next to the program.
+fn claude_dir() -> std::path::PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("claude"))).unwrap_or_else(|| "claude".into())
+}
+
+/// Hook mode (`--claude <state>`): records the state of the session whose hook input arrives
+/// on stdin. Needs no rights and touches no hardware; only the state word is stored.
+fn claude_report(state: &str) {
+    use std::io::Read;
+    let mut input = String::new();
+    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+    // The hook input is JSON; the session id is a plain string, so no parser is needed.
+    let id: String = input
+        .split_once("\"session_id\"")
+        .and_then(|(_, rest)| rest.split('"').nth(1))
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(64)
+        .collect();
+    let dir = claude_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(if id.is_empty() { "unknown" } else { &id });
+    // The Claude app's own id for this session, when the app started it; a link can open it.
+    let app = std::env::var("CLAUDE_CODE_HOST_SESSION_ID").ok().filter(|id| app_id_ok(id)).unwrap_or_default();
+    let _ = match state {
+        "working" | "waiting" | "idle" => std::fs::write(&file, format!("{state}\n{app}")),
+        _ => std::fs::remove_file(&file),
+    };
+    // Tidy up after sessions that never said goodbye.
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if file_age(&entry.path()).is_some_and(|age| age > Duration::from_secs(86_400)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Only ids of this exact shape are ever put in a link.
+fn app_id_ok(id: &str) -> bool {
+    id.strip_prefix("local_").is_some_and(|rest| {
+        (1..=64).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetShellWindow() -> *mut c_void;
+    fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    #[link_name = "OpenProcess"]
+    fn open_process(access: u32, inherit: i32, process: u32) -> *mut c_void;
+    #[link_name = "CloseHandle"]
+    fn close_handle(handle: *mut c_void) -> i32;
+}
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+    fn DuplicateTokenEx(token: *mut c_void, access: u32, attributes: *const c_void, level: u32, kind: u32, new: *mut *mut c_void) -> i32;
+    fn CreateProcessWithTokenW(
+        token: *mut c_void, logon: u32, app: *const u16, command: *mut u16, flags: u32,
+        environment: *const c_void, directory: *const u16, startup: *const u64, info: *mut [usize; 3],
+    ) -> i32;
+}
+
+/// Opens a link the way a double-click would, with the desktop shell's ordinary rights and
+/// never this program's elevated ones: the handler is started under a copy of the shell's
+/// own token. Without the right to do that (not elevated) a plain start is already ordinary.
+fn open_link(link: &str) {
+    let mut command = wide(&format!("rundll32.exe url.dll,FileProtocolHandler {link}"));
+    // SAFETY: every pointer is to a live local; handles are checked and closed.
+    let started = unsafe {
+        let mut process_id = 0u32;
+        GetWindowThreadProcessId(GetShellWindow(), &mut process_id);
+        let process = open_process(0x0400, 0, process_id);
+        let (mut token, mut copy) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let mut ok = !process.is_null() && OpenProcessToken(process, 0x0002, &mut token) != 0;
+        ok = ok && DuplicateTokenEx(token, 0x018B, std::ptr::null(), 2, 1, &mut copy) != 0;
+        if ok {
+            let mut startup = [0u64; 13];
+            startup[0] = 104;
+            let mut info = [0usize; 3];
+            ok = CreateProcessWithTokenW(
+                copy, 0, std::ptr::null(), command.as_mut_ptr(), 0,
+                std::ptr::null(), std::ptr::null(), startup.as_ptr(), &mut info,
+            ) != 0;
+            if ok {
+                close_handle(info[0] as *mut c_void);
+                close_handle(info[1] as *mut c_void);
+            }
+        }
+        for handle in [copy, token, process] {
+            if !handle.is_null() {
+                close_handle(handle);
+            }
+        }
+        ok
+    };
+    if !started {
+        let _ = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", link]).spawn();
+    }
+}
+
+/// The sessions on numpad / * -: state file and app session id.
+static SLOTS: Mutex<[Option<(std::path::PathBuf, String)>; 3]> = Mutex::new([None, None, None]);
+/// 0 empty, 1 finished, 2 waiting for the user.
+static SLOT_KIND: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
+static SLOT_LEVEL: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
+static CLAUDE_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// Background thread: while Num Lock is off, claims numpad / * - for the slots that hold a
+/// session, and on a tap asks the Claude app to open it. The link is opened with the shell's
+/// ordinary rights, not this program's.
+fn watch_slot_keys() {
+    let mut held = [false; 3];
+    loop {
+        sleep(Duration::from_millis(30));
+        // SAFETY: plain calls; `msg` is a valid MSG-sized buffer and no window is involved.
+        unsafe {
+            let mut msg: Msg = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 1) != 0 {
+                if msg.message != 0x0312 || msg.wparam >= 3 {
+                    continue;
+                }
+                let taken = SLOTS.lock().ok().and_then(|mut slots| slots[msg.wparam].take());
+                if let Some((file, app)) = taken.filter(|(_, app)| app_id_ok(app)) {
+                    let _ = std::fs::write(&file, format!("seen\n{app}"));
+                    SLOT_KIND[msg.wparam].store(0, Ordering::Relaxed);
+                    open_link(&format!("claude://code/continue?session={app}"));
+                }
+            }
+            let armed = CLAUDE_KEYS.load(Ordering::Relaxed) && GetKeyState(0x90) & 1 == 0;
+            for slot in 0..3 {
+                let want = armed && SLOT_KIND[slot].load(Ordering::Relaxed) != 0;
+                if want && !held[slot] {
+                    held[slot] = RegisterHotKey(std::ptr::null_mut(), slot as i32, 0x4000, SLOT_CODES[slot]) != 0;
+                } else if !want && held[slot] {
+                    UnregisterHotKey(std::ptr::null_mut(), slot as i32);
+                    held[slot] = false;
+                }
+            }
+        }
+    }
+}
+
+fn file_age(path: &std::path::Path) -> Option<Duration> {
+    std::fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
+}
+
+/// Background thread: keeps `CLAUDE` current from the session state files, easing each level
+/// toward its target so changes cross-fade. A state that has not been refreshed for a while
+/// is ignored, so a closed or crashed session cannot leave the ring running.
+fn watch_claude() {
+    let dir = claude_dir();
+    let (mut state, mut before) = (0, 0);
+    let mut flash_until = Instant::now();
+    let mut levels = [0.0f32; 3];
+    let mut slot_levels = [0.0f32; 3];
+    for pass in 0u64.. {
+        sleep(TICK);
+        if pass % 10 == 0 {
+            state = 0;
+            // Sessions that could take a key: (age, file, app id, kind), oldest first.
+            let mut ready = Vec::new();
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let Some(age) = file_age(&path) else { continue };
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let mut lines = text.lines();
+                let word = lines.next().unwrap_or("").trim();
+                let app = lines.next().unwrap_or("").trim().to_string();
+                state = state.max(match word {
+                    "working" if age < Duration::from_secs(900) => 1,
+                    "waiting" if age < Duration::from_secs(3600) => 2,
+                    _ => 0,
+                });
+                let kind = match word { "idle" => 1, "waiting" => 2, _ => 0 };
+                if kind != 0 && age < Duration::from_secs(43_200) && app_id_ok(&app) {
+                    ready.push((age, path, app, kind));
+                }
+            }
+            ready.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Ok(mut slots) = SLOTS.lock() {
+                // A session keeps its key until it clears; free keys go to the oldest others.
+                for slot in slots.iter_mut() {
+                    if slot.as_ref().is_some_and(|(file, _)| !ready.iter().any(|r| &r.1 == file)) {
+                        *slot = None;
+                    }
+                }
+                for (_, file, app, _) in &ready {
+                    if !slots.iter().flatten().any(|(held, _)| held == file) {
+                        if let Some(free) = slots.iter_mut().find(|slot| slot.is_none()) {
+                            *free = Some((file.clone(), app.clone()));
+                        }
+                    }
+                }
+                for (i, slot) in slots.iter().enumerate() {
+                    let kind = slot.as_ref().and_then(|(file, _)| ready.iter().find(|r| &r.1 == file)).map_or(0, |r| r.3);
+                    SLOT_KIND[i].store(kind, Ordering::Relaxed);
+                }
+            }
+            if before == 1 && state == 0 {
+                flash_until = Instant::now() + Duration::from_millis(700);
+            }
+            before = state;
+        }
+        let targets = [state == 1, state == 2, state == 0 && Instant::now() < flash_until];
+        for i in 0..3 {
+            // About 0.4 s to fade in, 0.8 s to fade out.
+            let step = if targets[i] { 1.0 / 16.0 } else { -1.0 / 32.0 };
+            levels[i] = (levels[i] + step).clamp(0.0, 1.0);
+            CLAUDE[i].store((levels[i] * 255.0) as u8, Ordering::Relaxed);
+            let step = if SLOT_KIND[i].load(Ordering::Relaxed) != 0 { 1.0 / 16.0 } else { -1.0 / 32.0 };
+            slot_levels[i] = (slot_levels[i] + step).clamp(0.0, 1.0);
+            SLOT_LEVEL[i].store((slot_levels[i] * 255.0) as u8, Ordering::Relaxed);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- mouse
 /// Part of the device path of the mouse receiver's long-report HID++ interface.
 const MOUSE_PATH_FILTER: &str = "vid_046d&pid_c54d&mi_02&col02";
@@ -1445,6 +1728,18 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|a| a == "--demo");
 
+    if let Some(at) = args.iter().position(|a| a == "--open-session") {
+        // Test aid: opens one session in the Claude app, exactly as a key tap would.
+        if let Some(app) = args.get(at + 1).filter(|id| app_id_ok(id)) {
+            open_link(&format!("claude://code/continue?session={app}"));
+        }
+        return;
+    }
+    if let Some(at) = args.iter().position(|a| a == "--claude") {
+        claude_report(args.get(at + 1).map(String::as_str).unwrap_or(""));
+        return;
+    }
+
     if args.iter().any(|a| a == "--probe") {
         match Sensor::open().and_then(|mut s| s.probe()) {
             Ok(text) => say(&text),
@@ -1503,6 +1798,8 @@ fn main() {
     }
     std::thread::spawn(watch_profile);
     std::thread::spawn(watch_mouse);
+    std::thread::spawn(watch_claude);
+    std::thread::spawn(watch_slot_keys);
     let started = Instant::now();
     let mut next_poll = started;
     let mut next_connect = started;
@@ -1649,7 +1946,12 @@ fn main() {
         };
         let stick = on && config.stick_reactive && !analog_keys(shown).is_empty();
         WANT_DEPTH.store(if stick { shown } else { 0 }, Ordering::Relaxed);
-        fast = typing || stick || battery.is_some();
+        fast = typing || stick || battery.is_some() || CLAUDE.iter().any(|level| level.load(Ordering::Relaxed) > 0)
+            || (0..3).any(|i| {
+                let level = SLOT_LEVEL[i].load(Ordering::Relaxed);
+                (level > 0 && level < 255) || (level > 0 && SLOT_KIND[i].load(Ordering::Relaxed) == 2)
+            });
+        CLAUDE_KEYS.store(config.claude && config.claude_keys, Ordering::Relaxed);
         sleep(if on && (config.keys_reactive || stick) { TICK } else { FRAME });
     }
 }

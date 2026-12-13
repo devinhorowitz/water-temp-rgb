@@ -70,6 +70,43 @@ lights and is never stored or sent. Fn and numpad Enter cannot be told apart thi
 not light.
 The zone key lists are constants in `src/main.rs` (`KEYS_RED`, `KEYS_BLACK`, ...).
 
+## Claude Code activity ring
+
+With `claude = 1` the eight numpad keys around 5 show what Claude Code sessions are doing: a
+light with a fading tail circles while any session is working, the ring swells and fades
+while one is waiting for you (a permission prompt or a question), and it glows once when the
+last one finishes. Every change cross-fades with the keys' usual colour.
+
+Claude Code reports its state through hooks. Each hook runs this program in a mode that
+needs no rights and touches no hardware:
+
+    water-temp-rgb.exe --claude working|waiting|idle|end
+
+It reads the hook's JSON from stdin, takes only the session id from it, and writes the state
+word to `claude\<session id>` next to the program. The running program reads that folder four
+times a second. A "working" state older than 15 minutes, or "waiting" older than an hour, is
+ignored, so a closed or crashed session cannot leave the ring running.
+
+Hooks to add under `hooks` in `~/.claude/settings.json` (exec form, so no shell is involved):
+`UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure` and `PermissionDenied` report
+`working`; `PermissionRequest`, `Elicitation` and `PreToolUse` matching `AskUserQuestion`
+report `waiting`; `Stop` reports `idle`; `SessionEnd` reports `end`.
+
+### Session keys (numpad / * -)
+
+With `claude_keys = 1`, each session that is waiting for you or has finished takes one of
+numpad `/`, `*` and `-`, oldest first. The key glows steadily for a finished session and
+swells for one that is waiting. A session keeps its key until you tap the key or type in
+that session.
+
+While Num Lock is off the program claims the keys that hold a session, and a tap opens that
+session in the Claude desktop app through its own link,
+`claude://code/continue?session=<id>`. With Num Lock on, or with no session on a key, the
+keys type as usual. The link is opened under a copy of the desktop shell's own token, so
+nothing starts with this program's rights, and only an id of the app's own form (`local_` plus letters, digits and dashes) is
+ever put in it. The hook records that id from `CLAUDE_CODE_HOST_SESSION_ID`; sessions
+started in a terminal have none, so they show on the ring but take no key.
+
 ## UPS battery display
 
 With `ups = 1` the program asks Windows (`GetSystemPowerStatus`) whether the PC is running on
