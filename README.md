@@ -156,6 +156,14 @@ written to the mouse's memory and onboard profiles are left alone. The colour is
 when it changes noticeably and repeated every ten seconds, because after idling or sleeping
 the mouse plays its own effect again while still reporting software control. The receiver's USB ID is a constant (`MOUSE_PATH_FILTER`).
 
+## Speaker unmute (Sound Blaster G3)
+
+The Sound Blaster G3 reports its speaker output as muted every time it powers up, so Windows
+starts muted after each boot or replug. With `unmute_speakers = 1` the program clears that
+mute for the first 15 seconds after the device appears; after that a mute is left alone, and
+the volume is never changed. `--speakers` prints the current state, and `--speakers --unmute`
+clears the mute once.
+
 ## Turbo cooling
 
 F16 puts the radiator fans and the pump in manual mode at full duty by writing the chip's fan

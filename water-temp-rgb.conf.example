@@ -103,3 +103,7 @@ stop = 41, 0, 220, 60
 stop = 44, 230, 200, 0
 stop = 47, 255, 100, 0
 stop = 50, 255, 0, 0
+
+# 1 = unmute the Sound Blaster G3's speaker output when it appears (at login, and when it is
+# plugged back in). Only the mute is cleared; the volume is not touched.
+unmute_speakers = 0

@@ -110,6 +110,10 @@ claude_keys = 1
 claude_ring = 58, 59, 60, 77, 93, 92, 91, 75
 claude_slot_leds = 38, 39, 40
 claude_slot_keys = 111, 106, 109
+# 1 = unmute the Sound Blaster G3's speaker output when it appears (at login, and when it is
+# plugged back in). The G3 reports itself muted every time it powers up. Only the mute is
+# cleared, and only in the first seconds after the device appears; the volume is not touched.
+unmute_speakers = 0
 # 0 = run without the water sensor (no admin rights or driver needed): colours follow
 # `fixed_temp`, and turbo, the fan bar and the fan alarm are off. For a PC without a loop.
 sensor = 1
@@ -172,6 +176,7 @@ struct Config {
     claude: bool,
     claude_colour: [f32; 3],
     claude_keys: bool,
+    unmute_speakers: bool,
     claude_ring: Vec<usize>,
     claude_slot_leds: [usize; 3],
     claude_slot_keys: [u32; 3],
@@ -222,6 +227,7 @@ impl Config {
             claude: false,
             claude_colour: [0.0; 3],
             claude_keys: false,
+            unmute_speakers: false,
             claude_ring: Vec::new(),
             claude_slot_leds: [usize::MAX; 3],
             claude_slot_keys: [0; 3],
@@ -301,6 +307,7 @@ impl Config {
                 Some(("claude_slot_keys", [a, b, c])) => { self.claude_slot_keys = [*a, *b, *c].map(|x| x.clamp(0.0, 255.0) as u32); true }
                 Some(("sensor", [v])) => { self.sensor = *v != 0.0; true }
                 Some(("fixed_temp", [v])) => { self.fixed_temp = v.clamp(0.0, 100.0); true }
+                Some(("unmute_speakers", [v])) => { self.unmute_speakers = *v != 0.0; true }
                 Some(("claude_keys", [v])) => { self.claude_keys = *v != 0.0; true }
                 Some(("claude_colour", [r, g, b])) => { self.claude_colour = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("turbo_key", [v])) => { self.turbo_key = *v != 0.0; true }
@@ -1284,6 +1291,132 @@ static CLAUDE_KEYS: AtomicBool = AtomicBool::new(false);
 /// Windows key codes of the three session keys, from the config.
 static SLOT_VK: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
+// ---------------------------------------------------------------- speaker unmute
+/// Set from the config: clear the mute on the speakers named below when they appear.
+static UNMUTE: AtomicBool = AtomicBool::new(false);
+/// Both must be in the endpoint's name, as in "Speakers (Sound Blaster G3)".
+const UNMUTE_NAME: [&str; 2] = ["Speakers", "Sound Blaster G3"];
+/// How long after the device appears its mute is cleared; later, a mute is the user's own.
+const UNMUTE_WINDOW: Duration = Duration::from_secs(15);
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *const c_void, model: u32) -> i32;
+    fn CoCreateInstance(class: *const Guid, outer: *const c_void, context: u32, iid: *const Guid, out: *mut *mut c_void) -> i32;
+    fn PropVariantClear(value: *mut [usize; 3]) -> i32;
+}
+const MM_ENUMERATOR_CLASS: Guid = Guid(0xBCDE0395, 0xE52F, 0x467C, [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E]);
+const MM_ENUMERATOR: Guid = Guid(0xA95664D2, 0x9614, 0x4F35, [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6]);
+const ENDPOINT_VOLUME: Guid = Guid(0x5CDF2C82, 0x841E, 0x4546, [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A]);
+/// PKEY_Device_FriendlyName.
+#[repr(C)]
+struct PropertyKey(Guid, u32);
+const FRIENDLY_NAME: PropertyKey = PropertyKey(Guid(0xa45c254e, 0xdf1c, 0x4efd, [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0]), 14);
+
+/// A COM interface pointer, released when dropped.
+struct Com(*mut c_void);
+impl Com {
+    /// The method at `index` in the interface's table, as a function of type `F`.
+    /// SAFETY: the caller names the right index and signature for this interface.
+    unsafe fn method<F: Copy>(&self, index: usize) -> F {
+        let table = *(self.0 as *const *const *const c_void);
+        std::mem::transmute_copy(&*table.add(index))
+    }
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: slot 2 of every COM interface is Release(this).
+        unsafe { self.method::<unsafe extern "system" fn(*mut c_void) -> u32>(2)(self.0) };
+    }
+}
+
+/// The wanted speakers, if present: (name, muted). With `clear`, a mute is removed.
+/// COM must be initialised on the calling thread.
+fn speakers(clear: bool) -> Option<(String, bool)> {
+    type Out = *mut *mut c_void;
+    // SAFETY: each call follows the documented Core Audio signature for the slot used, every
+    // out-pointer is a live local, and results are checked before the pointers are used.
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        if CoCreateInstance(&MM_ENUMERATOR_CLASS, std::ptr::null(), 23, &MM_ENUMERATOR, &mut raw) < 0 {
+            return None;
+        }
+        let enumerator = Com(raw);
+        // IMMDeviceEnumerator::EnumAudioEndpoints(render, active)
+        let list: unsafe extern "system" fn(*mut c_void, u32, u32, Out) -> i32 = enumerator.method(3);
+        if list(enumerator.0, 0, 1, &mut raw) < 0 {
+            return None;
+        }
+        let devices = Com(raw);
+        let mut count = 0u32;
+        let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = devices.method(3);
+        get_count(devices.0, &mut count);
+        for index in 0..count {
+            let item: unsafe extern "system" fn(*mut c_void, u32, Out) -> i32 = devices.method(4);
+            if item(devices.0, index, &mut raw) < 0 {
+                continue;
+            }
+            let device = Com(raw);
+            let open: unsafe extern "system" fn(*mut c_void, u32, Out) -> i32 = device.method(4);
+            if open(device.0, 0, &mut raw) < 0 {
+                continue;
+            }
+            let store = Com(raw);
+            // A PROPVARIANT: the type in the first two bytes, a string pointer in the second word.
+            let mut value = [0usize; 3];
+            let get: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut [usize; 3]) -> i32 = store.method(5);
+            if get(store.0, &FRIENDLY_NAME, &mut value) < 0 {
+                continue;
+            }
+            let mut name = String::new();
+            if value[0] as u16 == 31 && value[1] != 0 {
+                let text = value[1] as *const u16;
+                let length = (0..512).take_while(|&i| *text.add(i) != 0).count();
+                name = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            }
+            PropVariantClear(&mut value);
+            if !UNMUTE_NAME.iter().all(|part| name.contains(part)) {
+                continue;
+            }
+            let activate: unsafe extern "system" fn(*mut c_void, *const Guid, u32, *const c_void, Out) -> i32 = device.method(3);
+            if activate(device.0, &ENDPOINT_VOLUME, 23, std::ptr::null(), &mut raw) < 0 {
+                continue;
+            }
+            let volume = Com(raw);
+            let mut muted = 0i32;
+            let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 = volume.method(15);
+            if get_mute(volume.0, &mut muted) < 0 {
+                continue;
+            }
+            if muted != 0 && clear {
+                let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 = volume.method(14);
+                set_mute(volume.0, 0, std::ptr::null());
+            }
+            return Some((name, muted != 0));
+        }
+        None
+    }
+}
+
+/// Background thread: clears the speakers' mute for a short while after they appear.
+fn watch_mute() {
+    // SAFETY: plain COM initialisation for this thread (multithreaded model).
+    unsafe { CoInitializeEx(std::ptr::null(), 0) };
+    let mut seen: Option<Instant> = None;
+    loop {
+        sleep(Duration::from_secs(1));
+        if !UNMUTE.load(Ordering::Relaxed) {
+            seen = None;
+            continue;
+        }
+        let fresh = seen.map_or(true, |at| at.elapsed() < UNMUTE_WINDOW);
+        match speakers(fresh) {
+            Some(_) => seen = seen.or(Some(Instant::now())),
+            None => seen = None, // unplugged: the next arrival starts a new window
+        }
+    }
+}
+
 /// Background thread: while Num Lock is off, claims numpad / * - for the slots that hold a
 /// session, and on a tap asks the Claude app to open it. The link is opened with the shell's
 /// ordinary rights, not this program's.
@@ -1825,6 +1958,16 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|a| a == "--speakers") {
+        // Shows the speakers `unmute_speakers` acts on; with `--unmute`, clears their mute once.
+        // SAFETY: plain COM initialisation for this thread.
+        unsafe { CoInitializeEx(std::ptr::null(), 0) };
+        say(&match speakers(args.iter().any(|a| a == "--unmute")) {
+            Some((name, muted)) => format!("{name}: {}", if muted { "muted" } else { "not muted" }),
+            None => format!("no active output named {} ({})", UNMUTE_NAME[0], UNMUTE_NAME[1]),
+        });
+        return;
+    }
     if args.iter().any(|a| a == "--keys") {
         say(&list_leds().unwrap_or_else(|e| format!("OpenRGB: {e}")));
         return;
@@ -1882,6 +2025,7 @@ fn main() {
     std::thread::spawn(watch_mouse);
     std::thread::spawn(watch_claude);
     std::thread::spawn(watch_slot_keys);
+    std::thread::spawn(watch_mute);
     let started = Instant::now();
     let mut next_poll = started;
     let mut next_connect = started;
@@ -2038,6 +2182,7 @@ fn main() {
                 (level > 0 && level < 255) || (level > 0 && SLOT_KIND[i].load(Ordering::Relaxed) == 2)
             });
         CLAUDE_KEYS.store(config.claude && config.claude_keys, Ordering::Relaxed);
+        UNMUTE.store(config.unmute_speakers, Ordering::Relaxed);
         for slot in 0..3 {
             SLOT_VK[slot].store(config.claude_slot_keys[slot], Ordering::Relaxed);
         }
