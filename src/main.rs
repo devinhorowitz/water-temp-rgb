@@ -9,7 +9,7 @@
 //!   water-temp-rgb --demo     sweep 32..52 C without touching the sensor
 #![windows_subsystem = "windows"]
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::ffi::c_void;
 use std::io::{Read, Write};
@@ -39,6 +39,11 @@ ripple_hue = 1.5
 ripple_period = 5
 # Wavelength in LEDs (a stick has 10).
 ripple_length = 10
+
+# Mouse (Logitech PRO 2 LIGHTSPEED): 1 = its logo shows the water colour. The colour is only
+# sent when it changes noticeably, to spare the battery.
+mouse = 1
+mouse_brightness = 1.0
 
 # Keyboard (Keychron Q6 HE). keyboard = 0 leaves the keyboard alone.
 keyboard = 1
@@ -119,6 +124,8 @@ struct Config {
     ripple_hue: f32,
     ripple_period: f32,
     ripple_length: f32,
+    mouse: bool,
+    mouse_brightness: f32,
     keyboard: bool,
     keyboard_brightness: f32,
     keyboard_black_brightness: f32,
@@ -156,6 +163,8 @@ impl Config {
             ripple_hue: 0.0,
             ripple_period: 1.0,
             ripple_length: 1.0,
+            mouse: false,
+            mouse_brightness: 0.0,
             keyboard: false,
             keyboard_brightness: 0.0,
             keyboard_black_brightness: 0.0,
@@ -215,6 +224,8 @@ impl Config {
                 Some(("press", [r, g, b])) => { self.press = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("stick_glow", [v])) => { self.stick_glow = v.clamp(0.0, 1.0); true }
                 Some(("stick_reactive", [v])) => { self.stick_reactive = *v != 0.0; true }
+                Some(("mouse", [v])) => { self.mouse = *v != 0.0; true }
+                Some(("mouse_brightness", [v])) => { self.mouse_brightness = v.clamp(0.0, 1.0); true }
                 Some(("keyboard", [v])) => { self.keyboard = *v != 0.0; true }
                 Some(("keyboard_brightness", [v])) => { self.keyboard_brightness = v.clamp(0.0, 1.0); true }
                 Some(("keyboard_black_brightness", [v])) => { self.keyboard_black_brightness = v.clamp(0.0, 1.0); true }
@@ -498,6 +509,39 @@ extern "system" {
     fn WriteFile(file: Handle, data: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
     fn ReadFile(file: Handle, data: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+}
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+/// The device interface class of HID devices.
+const HID_CLASS: Guid = Guid(0x4d1e55b2, 0xf16f, 0x11cf, [0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30]);
+#[repr(C)]
+struct InterfaceData {
+    size: u32,
+    class: Guid,
+    flags: u32,
+    reserved: usize,
+}
+#[repr(C)]
+struct Overlapped {
+    internal: [usize; 2],
+    offset: [u32; 2],
+    event: Handle,
+}
+
+#[link(name = "setupapi")]
+extern "system" {
+    fn SetupDiGetClassDevsW(class: *const Guid, enumerator: *const u16, parent: Handle, flags: u32) -> Handle;
+    fn SetupDiEnumDeviceInterfaces(set: Handle, device: *const c_void, class: *const Guid, index: u32, data: *mut InterfaceData) -> i32;
+    fn SetupDiGetDeviceInterfaceDetailW(set: Handle, data: *const InterfaceData, detail: *mut u8, size: u32, required: *mut u32, device: *mut c_void) -> i32;
+    fn SetupDiDestroyDeviceInfoList(set: Handle) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateEventW(attrs: *const c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
+    fn GetOverlappedResult(file: Handle, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
+    fn CancelIo(file: Handle) -> i32;
 }
 
 #[link(name = "user32")]
@@ -896,6 +940,187 @@ fn watch_profile() {
     }
 }
 
+// ---------------------------------------------------------------- mouse
+/// Part of the device path of the mouse receiver's long-report HID++ interface.
+const MOUSE_PATH_FILTER: &str = "vid_046d&pid_c54d&mi_02&col02";
+/// Colour the mouse should show, as 0x01RRGGBB (0 = nothing to show yet or mouse disabled).
+static MOUSE_COLOUR: AtomicU32 = AtomicU32::new(0);
+
+/// Finds the Windows device path of the first present HID interface whose path contains `filter`.
+fn find_hid(filter: &str) -> Option<String> {
+    // SAFETY: standard SetupAPI enumeration; buffers are sized as the API requires and the
+    // device list is destroyed before returning.
+    unsafe {
+        // present devices | device interfaces
+        let set = SetupDiGetClassDevsW(&HID_CLASS, std::ptr::null(), std::ptr::null_mut(), 0x02 | 0x10);
+        if set as isize == -1 {
+            return None;
+        }
+        let mut found = None;
+        for index in 0..512 {
+            let mut data = InterfaceData { size: std::mem::size_of::<InterfaceData>() as u32, class: Guid(0, 0, 0, [0; 8]), flags: 0, reserved: 0 };
+            if SetupDiEnumDeviceInterfaces(set, std::ptr::null(), &HID_CLASS, index, &mut data) == 0 {
+                break;
+            }
+            // Detail buffer: a u32 size field (8 on 64-bit Windows) followed by the path.
+            let mut detail = [0u32; 300];
+            detail[0] = 8;
+            if SetupDiGetDeviceInterfaceDetailW(set, &data, detail.as_mut_ptr().cast(), 1200, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                continue;
+            }
+            let chars = std::slice::from_raw_parts(detail.as_ptr().cast::<u16>().add(2), 596);
+            let path = String::from_utf16_lossy(&chars[..chars.iter().position(|&c| c == 0).unwrap_or(0)]);
+            if path.to_ascii_lowercase().contains(filter) {
+                found = Some(path);
+                break;
+            }
+        }
+        SetupDiDestroyDeviceInfoList(set);
+        found
+    }
+}
+
+/// An open HID++ (Logitech) long-report channel to the mouse behind a wireless receiver.
+struct Mouse {
+    file: Handle,
+    event: Handle,
+}
+
+impl Mouse {
+    fn open() -> Option<Mouse> {
+        let path = find_hid(MOUSE_PATH_FILTER)?;
+        // SAFETY: NUL-terminated path; handles are checked here and closed in Drop.
+        unsafe {
+            // read + write, shared, open existing, overlapped (so reads can time out)
+            let file = CreateFileW(wide(&path).as_ptr(), 0xC000_0000, 3, std::ptr::null(), 3, 0x4000_0000, std::ptr::null_mut());
+            if file.is_null() || file as isize == -1 {
+                return None;
+            }
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            Some(Mouse { file, event })
+        }
+    }
+
+    /// One overlapped read or write of a 20-byte report, giving up after `ms`.
+    fn transfer(&self, buffer: &mut [u8; 20], write: bool, ms: u32) -> bool {
+        let mut o = Overlapped { internal: [0; 2], offset: [0; 2], event: self.event };
+        let mut n = 0u32;
+        // SAFETY: `buffer` and `o` outlive the operation: it either completes or is cancelled
+        // and waited for before this function returns.
+        unsafe {
+            let o_ptr = (&mut o as *mut Overlapped).cast::<c_void>();
+            let started = if write {
+                WriteFile(self.file, buffer.as_ptr(), 20, &mut n, o_ptr)
+            } else {
+                ReadFile(self.file, buffer.as_mut_ptr(), 20, &mut n, o_ptr)
+            };
+            if started != 0 {
+                return true;
+            }
+            if WaitForSingleObject(self.event, ms) != 0 {
+                CancelIo(self.file);
+                GetOverlappedResult(self.file, &mut o, &mut n, 1);
+                return false;
+            }
+            GetOverlappedResult(self.file, &mut o, &mut n, 0) != 0 && n == 20
+        }
+    }
+
+    /// Sends one HID++ 2.0 request to the mouse and returns the reply's parameter bytes.
+    fn request(&self, feature: u8, function: u8, params: &[u8]) -> Option<[u8; 16]> {
+        const DEVICE: u8 = 1; // the mouse paired to the receiver
+        const SOFTWARE_ID: u8 = 0x07; // tags our requests so other programs' replies are skipped
+        let mut out = [0u8; 20];
+        out[..4].copy_from_slice(&[0x11, DEVICE, feature, function << 4 | SOFTWARE_ID]);
+        out[4..4 + params.len()].copy_from_slice(params);
+        if !self.transfer(&mut out, true, 500) {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            let mut reply = [0u8; 20];
+            if !self.transfer(&mut reply, false, 800) {
+                return None;
+            }
+            if reply[..4] == out[..4] {
+                return reply[4..].try_into().ok();
+            }
+            if reply[1] == DEVICE && reply[2] == 0xFF && reply[3..5] == out[2..4] {
+                return None; // the mouse reported an error (asleep, unsupported...)
+            }
+        }
+        None
+    }
+
+    /// Finds the RGB effects feature (0x8071) and its fixed-colour effect; returns their indexes.
+    fn lighting(&self) -> Option<(u8, u8)> {
+        let feature = self.request(0x00, 0, &[0x80, 0x71])?[0];
+        if feature == 0 {
+            return None;
+        }
+        // Zone 0's effects: bytes 2-3 of each answer are the effect ID; 0x0001 is "fixed".
+        (0..8u8).find_map(|effect| {
+            let info = self.request(feature, 0, &[0x00, effect, 0x00])?;
+            (info[2..4] == [0x00, 0x01]).then_some((feature, effect))
+        })
+    }
+
+    /// Takes software control of the lighting if needed and shows a fixed colour. Nothing
+    /// is saved to the mouse's own memory.
+    fn show(&self, (feature, effect): (u8, u8), [r, g, b]: [u8; 3]) -> Option<()> {
+        if self.request(feature, 5, &[0x00])?[1..3] != [0x03, 0x05] {
+            self.request(feature, 5, &[0x01, 0x03, 0x05])?;
+        }
+        // zone 0, the fixed effect, its ten parameter bytes (colour first), then "do not save"
+        self.request(feature, 1, &[0x00, effect, r, g, b, 0, 0, 0, 0, 0, 0, 0, 0x01]).map(|_| ())
+    }
+
+    /// Whether our colour is still in force (false after the mouse was off or re-paired).
+    fn holding(&self, feature: u8) -> bool {
+        self.request(feature, 5, &[0x00]).is_some_and(|r| r[1..3] == [0x03, 0x05])
+    }
+}
+
+impl Drop for Mouse {
+    fn drop(&mut self) {
+        // SAFETY: both handles were opened by `open` and are not used after this.
+        unsafe {
+            CloseHandle(self.file);
+            CloseHandle(self.event);
+        }
+    }
+}
+
+/// Background thread: keeps the mouse logo on `MOUSE_COLOUR`, sending only when it changes
+/// noticeably or the mouse has lost it.
+fn watch_mouse() {
+    let mut mouse: Option<(Mouse, (u8, u8))> = None;
+    let mut shown: Option<[u8; 3]> = None;
+    loop {
+        sleep(POLL);
+        let wanted = MOUSE_COLOUR.load(Ordering::Relaxed);
+        if wanted == 0 {
+            continue;
+        }
+        let colour = [(wanted >> 16) as u8, (wanted >> 8) as u8, wanted as u8];
+        if mouse.is_none() {
+            mouse = Mouse::open().and_then(|m| m.lighting().map(|l| (m, l)));
+            shown = None;
+        }
+        let Some((m, lighting)) = mouse.as_ref() else {
+            sleep(POLL * 3); // not plugged in, asleep or switched off: look again later
+            continue;
+        };
+        let changed = shown.is_none_or(|old| (0..3).any(|c| old[c].abs_diff(colour[c]) >= 8));
+        if changed || !m.holding(lighting.0) {
+            match m.show(*lighting, colour) {
+                Some(()) => shown = Some(colour),
+                None => mouse = None, // reopen and retry on a later pass
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- OpenRGB client
 struct Lights {
     stream: TcpStream,
@@ -1143,6 +1368,7 @@ fn main() {
         fail(w);
     }
     std::thread::spawn(watch_profile);
+    std::thread::spawn(watch_mouse);
     let started = Instant::now();
     let mut next_poll = started;
     let mut next_connect = started;
@@ -1208,6 +1434,9 @@ fn main() {
         }
 
         if let Some(t) = smoothed {
+            let [r, g, b] = dim(config.scale(t), config.mouse_brightness);
+            let packed = 1 << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+            MOUSE_COLOUR.store(if config.mouse { packed } else { 0 }, Ordering::Relaxed);
             if lights.is_none() && now >= next_connect {
                 match Lights::connect(config.keyboard) {
                     Ok(l) => lights = Some(l),

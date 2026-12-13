@@ -70,6 +70,15 @@ lights and is never stored or sent. Fn and numpad Enter cannot be told apart thi
 not light.
 The zone key lists are constants in `src/main.rs` (`KEYS_RED`, `KEYS_BLACK`, ...).
 
+## Mouse (Logitech PRO 2 LIGHTSPEED)
+
+With `mouse = 1` the mouse's logo shows the water colour. The program finds the LIGHTSPEED
+receiver's HID++ interface itself and uses the RGB effects feature (0x8071): it takes software
+control of the lighting and sets the fixed-colour effect in its non-saving form, so nothing is
+written to the mouse's memory and onboard profiles are left alone. To spare the battery a
+colour is sent only when it has changed noticeably; a small check every few seconds restores
+it after the mouse sleeps. The receiver's USB ID is a constant (`MOUSE_PATH_FILTER`).
+
 ## Turbo cooling
 
 F16 puts the radiator fans and the pump in manual mode at full duty by writing the chip's fan

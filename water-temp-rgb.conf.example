@@ -17,6 +17,11 @@ ripple_period = 5
 # Wavelength in LEDs (a stick has 10).
 ripple_length = 10
 
+# Mouse (Logitech PRO 2 LIGHTSPEED): 1 = its logo shows the water colour. The colour is only
+# sent when it changes noticeably, to spare the battery.
+mouse = 1
+mouse_brightness = 1.0
+
 # Keyboard (Keychron Q6 HE). keyboard = 0 leaves the keyboard alone.
 keyboard = 1
 # Brightness of the white keys (water colour with ripple) and of the black keys (flat, dim).
