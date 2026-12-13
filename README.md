@@ -52,6 +52,11 @@ arrows:
 | F13 / F14 / F15 | The one for the active analog profile is lit in the `marker` colour; the joystick profile's pulses in the `stick` colour |
 | Any key | Switches to the `press` colour while Windows reports it held, then fades back |
 | W, A, S, D | `stick` colour while profile 3 (joystick) is active: dim at rest, brighter and whiter the further each key is pressed, with a glow on the neighbouring keys |
+| Flight keys | In profile 2 (flight): W, A, S, D, Q, E, Space and Left Ctrl in the `flight` colour, brightening with depth |
+| F1-F4, F9-F12 | Radiator fan speed, mirrored: F1 and F12 light at `fan_bar_min` duty, filling inward to F4 and F9 at `fan_bar_max` |
+| F5-F8 | Pulse in the `turbo` colour while turbo cooling is on |
+| F16 | Toggles turbo cooling; pulses in the `turbo` colour while it is on |
+| F1-F12 | Blink red while the pump or the radiator fans read 0 RPM |
 | Num Lock | Left to the keyboard's own indicator |
 
 The active profile is read from the keyboard over its raw HID interface with Keychron's
@@ -64,6 +69,15 @@ Held keys are found with `GetAsyncKeyState`, 40 times a second; that state is us
 lights and is never stored or sent. Fn and numpad Enter cannot be told apart this way and do
 not light.
 The zone key lists are constants in `src/main.rs` (`KEYS_RED`, `KEYS_BLACK`, ...).
+
+## Turbo cooling
+
+F16 puts the radiator fans and the pump in manual mode at full duty by writing the chip's fan
+control registers (the same ones LibreHardwareMonitor uses). Pressing it again writes back the
+mode and value the firmware had, so the BIOS fan curves resume. The saved values are also kept
+in `water-temp-rgb.turbo`, so a restart of the program hands the fans back; a reboot always
+restores the BIOS settings. The fan channels are constants (`TURBO`, `RADIATOR_CHANNEL`,
+`PUMP_CHANNEL`); find yours with `--fans` before enabling this on another board.
 
 ## Other boards
 
@@ -86,6 +100,7 @@ water-temp-rgb            run in the background (no window)
 water-temp-rgb --once     print the temperature and colour once
 water-temp-rgb --demo     sweep 32-52 C without reading the sensor
 water-temp-rgb --profile  print the keyboard profile and lighting effect (diagnostics)
+water-temp-rgb --fans     print every fan channel's mode, duty and speed (read-only)
 water-temp-rgb --probe    print the chip's setup registers and raw readings (diagnostics)
 ```
 

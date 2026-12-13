@@ -55,6 +55,8 @@ marker = 255, 255, 255
 marker_brightness = 0.8
 # Colour of W, A, S, D while the joystick profile is active.
 stick = 150, 0, 255
+# Colour of the flight profile's analog keys (W, A, S, D, Q, E, Space, Left Ctrl) and its marker.
+flight = 255, 150, 0
 # 1 = W, A, S, D brighten with how far each key is pressed (joystick profile only); 0 = off.
 stick_reactive = 1
 # How strongly the keys around a pressed stick key take on its colour, 0 to 1 (0 = off).
@@ -65,6 +67,18 @@ press = 255, 255, 255
 press_brightness = 1.0
 # Seconds a key takes to fade back after release (0 = instant).
 press_fade = 0.2
+# 1 = the F row shows radiator fan speed, mirrored: F1 and F12 light at fan_bar_min percent
+# duty, filling inward to F4 and F9 at fan_bar_max. F5-F8 light in the turbo colour while
+# turbo cooling is on.
+fan_bar = 1
+fan_bar_min = 20
+fan_bar_max = 80
+fan_bar_colour = 255, 255, 255
+# 1 = F1-F12 blink red while the pump or the radiator fans read 0 RPM.
+fan_alarm = 1
+# 1 = F16 toggles turbo cooling; while it is on the key pulses in the `turbo` colour.
+turbo_key = 1
+turbo = 255, 0, 0
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1
@@ -114,6 +128,14 @@ struct Config {
     marker: [f32; 3],
     marker_brightness: f32,
     stick: [f32; 3],
+    flight: [f32; 3],
+    turbo_key: bool,
+    fan_bar: bool,
+    fan_alarm: bool,
+    fan_bar_min: f32,
+    fan_bar_max: f32,
+    fan_bar_colour: [f32; 3],
+    turbo: [f32; 3],
     profile: i8,
     stick_reactive: bool,
     stick_glow: f32,
@@ -143,6 +165,14 @@ impl Config {
             marker: [0.0; 3],
             marker_brightness: 0.0,
             stick: [0.0; 3],
+            flight: [0.0; 3],
+            turbo_key: false,
+            fan_bar: false,
+            fan_alarm: false,
+            fan_bar_min: 0.0,
+            fan_bar_max: 100.0,
+            fan_bar_colour: [0.0; 3],
+            turbo: [0.0; 3],
             profile: 0,
             stick_reactive: false,
             stick_glow: 0.0,
@@ -194,6 +224,14 @@ impl Config {
                 Some(("profile", [v])) => { self.profile = v.clamp(-1.0, 3.0) as i8; true }
                 Some(("accent", [r, g, b])) => { self.accent = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("marker", [r, g, b])) => { self.marker = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
+                Some(("fan_alarm", [v])) => { self.fan_alarm = *v != 0.0; true }
+                Some(("fan_bar", [v])) => { self.fan_bar = *v != 0.0; true }
+                Some(("fan_bar_min", [v])) => { self.fan_bar_min = v.clamp(0.0, 100.0); true }
+                Some(("fan_bar_max", [v])) => { self.fan_bar_max = v.clamp(0.0, 100.0); true }
+                Some(("fan_bar_colour", [r, g, b])) => { self.fan_bar_colour = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
+                Some(("turbo_key", [v])) => { self.turbo_key = *v != 0.0; true }
+                Some(("turbo", [r, g, b])) => { self.turbo = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
+                Some(("flight", [r, g, b])) => { self.flight = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("stick", [r, g, b])) => { self.stick = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("stop", [t, r, g, b])) => {
                     stops.push((*t, [*r, *g, *b].map(|c| c.clamp(0.0, 255.0))));
@@ -263,10 +301,10 @@ impl Config {
     }
 
     /// Colour of one keyboard LED, by its index in the Q6 HE's LED order.
-    fn key(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 4], pressed: f32) -> [u8; 3] {
+    fn key(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 8], pressed: f32) -> [u8; 3] {
         let base = self.key_base(t, seconds, led, profile, depth);
-        // In the joystick profile the stick keys show their analog depth instead.
-        let analog = profile == 3 && self.stick_reactive && KEYS_STICK.contains(&led);
+        // In the analog profiles the analog keys show their depth instead.
+        let analog = self.stick_reactive && analog_keys(profile).iter().any(|k| k.0 == led);
         if pressed <= 0.0 || analog {
             return base;
         }
@@ -275,7 +313,7 @@ impl Config {
     }
 
     /// Colour of one keyboard LED before the key-press highlight.
-    fn key_base(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 4]) -> [u8; 3] {
+    fn key_base(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 8]) -> [u8; 3] {
         let tau = std::f32::consts::TAU;
         if KEYS_RED.contains(&led) {
             return if t >= self.overheat {
@@ -284,23 +322,53 @@ impl Config {
                 dim(self.accent, self.accent_brightness)
             };
         }
-        if let (3, Some(i)) = (profile, KEYS_STICK.iter().position(|&k| k == led)) {
+        let turbo = TURBO_ON.load(Ordering::Relaxed);
+        if (1..=12).contains(&led) && self.fan_alarm && FAN_FAULT.load(Ordering::Relaxed) {
+            // Pump or radiator fans stopped: the whole F1-F12 row blinks red.
+            return dim([255.0, 0.0, 0.0], if (seconds * 2.0).fract() < 0.5 { 1.0 } else { 0.05 });
+        }
+        if self.fan_bar && (5..=8).contains(&led) && turbo {
+            // The middle four keys are the 100% step, lit only by turbo.
+            return dim(self.turbo, 0.6 + 0.3 * (tau * seconds / 2.5).sin());
+        }
+        // Fan-speed bar, mirrored: F1 and F12 light first, then inward to F4 and F9.
+        let step = match led {
+            1..=4 => Some(led - 1),
+            9..=12 => Some(12 - led),
+            _ => None,
+        };
+        if let (true, Some(i)) = (self.fan_bar && FAN_DUTY_KNOWN.load(Ordering::Relaxed), step) {
+            let percent = FAN_DUTY.load(Ordering::Relaxed) as f32 / 2.55;
+            let span = (self.fan_bar_max - self.fan_bar_min).max(1.0);
+            let level = 1.0 + 3.0 * ((percent - self.fan_bar_min) / span).clamp(0.0, 1.0);
+            // Steps fill one after another; the one being reached fades in.
+            let fill = (level - i as f32).clamp(0.0, 1.0);
+            let off = dim(self.scale(t), self.keyboard_black_brightness);
+            let lit = dim(self.fan_bar_colour, self.marker_brightness);
+            return [0, 1, 2].map(|c| (off[c] as f32 + (lit[c] as f32 - off[c] as f32) * fill) as u8);
+        }
+        if led == KEY_TURBO && turbo {
+            return dim(self.turbo, 0.6 + 0.3 * (tau * seconds / 2.5).sin());
+        }
+        // Colour of the active analog profile: flight (2) or joystick (3).
+        let analog_colour = if profile == 2 { self.flight } else { self.stick };
+        if let Some(i) = analog_keys(profile).iter().position(|k| k.0 == led) {
             let pulse = (tau * seconds / 3.0).sin();
             if !self.stick_reactive {
-                return dim(self.stick, 0.6 + 0.25 * pulse);
+                return dim(analog_colour, 0.6 + 0.25 * pulse);
             }
             // Resting: a dim slow pulse. Pressed: brighter with depth, whitening near the bottom.
             let d = press(depth[i]);
             let idle = 0.22 + 0.06 * pulse;
             let white = d * d; // pure white at the bottom
-            return dim(self.stick.map(|c| c + (255.0 - c) * white), idle + (1.0 - idle) * d);
+            return dim(analog_colour.map(|c| c + (255.0 - c) * white), idle + (1.0 - idle) * d);
         }
         let marked = (1..=3).contains(&profile) && led == KEYS_PROFILE[profile as usize - 1];
         // Num Lock is left alone: the keyboard's firmware draws its own indicator on that key.
-        if marked && profile == 3 {
-            // The joystick profile's marker pulses in the stick colour so it is hard to miss.
+        if marked && profile >= 2 {
+            // An analog profile's marker pulses in that profile's colour so it is hard to miss.
             let beat = 0.5 + 0.5 * (tau * seconds / 1.2).sin();
-            return dim(self.stick.map(|c| c + (255.0 - c) * 0.25 * beat), 0.3 + 0.7 * beat);
+            return dim(analog_colour.map(|c| c + (255.0 - c) * 0.25 * beat), 0.3 + 0.7 * beat);
         }
         if marked {
             return dim(self.marker, self.marker_brightness);
@@ -352,7 +420,27 @@ const KEYS_BLACK_MORE: [usize; 3] = [100, 101, 102];
 /// F13, F14, F15: the keys that select profiles 1, 2 and 3.
 const KEYS_PROFILE: [usize; 3] = [16, 17, 18];
 /// W, A, S, D.
-const KEYS_STICK: [usize; 4] = [43, 63, 64, 65];
+/// F16: the turbo cooling key.
+const KEY_TURBO: usize = 19;
+/// Whether turbo cooling is on.
+static TURBO_ON: AtomicBool = AtomicBool::new(false);
+
+/// Analog keys of the joystick profile (3): LED index and matrix (row, column) of W, A, S, D.
+const KEYS_STICK: [(usize, (u8, u8)); 4] = [(43, (2, 2)), (63, (3, 1)), (64, (3, 2)), (65, (3, 3))];
+/// Analog keys of the flight profile (2): W, A, S, D, Q, E, Space, Left Ctrl.
+const KEYS_FLIGHT: [(usize, (u8, u8)); 8] = [
+    (43, (2, 2)), (63, (3, 1)), (64, (3, 2)), (65, (3, 3)),
+    (42, (2, 1)), (44, (2, 3)), (98, (5, 6)), (95, (5, 0)),
+];
+
+/// The keys that are analog in `profile`, in the order their depths are stored.
+fn analog_keys(profile: u8) -> &'static [(usize, (u8, u8))] {
+    match profile {
+        2 => &KEYS_FLIGHT,
+        3 => &KEYS_STICK,
+        _ => &[],
+    }
+}
 /// Keys around W, A, S and D (same order): 2 3 Q E / Q Caps Shift Z / Z X / E R F X C.
 const STICK_NEIGHBOURS: [&[usize]; 4] =
     [&[22, 23, 42, 44], &[42, 62, 78, 79], &[79, 80], &[44, 45, 66, 80, 81]];
@@ -428,6 +516,25 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 // ---------------------------------------------------------------- sensor
+// Fan control registers of the NCT67xx family, per channel (as in LibreHardwareMonitor).
+const FAN_MODE_REG: [u16; 7] = [0x102, 0x202, 0x302, 0x802, 0x902, 0xA02, 0xB02];
+const FAN_COMMAND_REG: [u16; 7] = [0x109, 0x209, 0x309, 0x809, 0x909, 0xA09, 0xB09];
+const FAN_OUTPUT_REG: [u16; 7] = [0x001, 0x003, 0x011, 0x013, 0x015, 0x017, 0x029];
+const FAN_COUNT_REG: [u16; 7] = [0x4B0, 0x4B2, 0x4B4, 0x4B6, 0x4B8, 0x4BA, 0x4CC];
+/// What turbo cooling drives: (fan channel, duty 0-255). On the ROG STRIX X870-I, channel 0
+/// is CHA_FAN (radiator fans) and channel 6 is AIO_PUMP (pump), as shown by `--fans`.
+/// An empty list makes the F16 key only light.
+const TURBO: &[(usize, u8)] = &[(0, 255), (6, 255)];
+/// Fan channel of the radiator fans, for the fan-speed bar (`None` turns the bar off).
+const RADIATOR_CHANNEL: Option<usize> = Some(0);
+/// Radiator fan duty as last read, 0-255 (meaningful only once `FAN_DUTY_KNOWN` is set).
+static FAN_DUTY: AtomicU8 = AtomicU8::new(0);
+static FAN_DUTY_KNOWN: AtomicBool = AtomicBool::new(false);
+/// Fan channel of the pump, for the fault alarm (`None` turns the alarm off).
+const PUMP_CHANNEL: Option<usize> = Some(6);
+/// Set while the pump or the radiator fans read 0 RPM.
+static FAN_FAULT: AtomicBool = AtomicBool::new(false);
+
 struct Sensor {
     exec: ExecFn,
     pawnio: Handle,
@@ -596,6 +703,88 @@ impl Sensor {
         }
     }
 
+    /// Reads or (with `write`) writes one banked monitor register, restoring the bank after.
+    fn register(&self, reg: u16, write: Option<u8>) -> Result<u8, String> {
+        let (index, data) = (self.base + 5, self.base + 6);
+        self.outb(index, 0x4E)?; // bank select register
+        let old_bank = self.inb(data)?;
+        self.outb(data, (reg >> 8) as u8)?;
+        self.outb(index, reg as u8)?;
+        let value = match write {
+            Some(v) => self.outb(data, v).map(|_| v),
+            None => self.inb(data),
+        };
+        self.outb(index, 0x4E)?;
+        self.outb(data, old_bank)?;
+        value
+    }
+
+    /// Speed of one fan channel in RPM (0 = stopped or not connected).
+    fn rpm(&self, ch: usize) -> Result<u32, String> {
+        let (high, low) = (self.register(FAN_COUNT_REG[ch], None)?, self.register(FAN_COUNT_REG[ch] + 1, None)?);
+        let count = (high as u32) << 5 | (low as u32 & 0x1F);
+        Ok(if count > 0x15 && count < 0x1FFF { 1_350_000 / count } else { 0 })
+    }
+
+    /// For the fan bar and fault alarm: the radiator fans' duty, and whether the radiator
+    /// fans or the pump are stopped. `None` until the channels are known.
+    fn fan_status(&mut self) -> Result<Option<(u8, bool)>, String> {
+        let (Some(fans), Some(pump)) = (RADIATOR_CHANNEL, PUMP_CHANNEL) else {
+            return Ok(None);
+        };
+        self.locked(|s| {
+            let duty = s.register(FAN_OUTPUT_REG[fans], None)?;
+            Ok(Some((duty, s.rpm(fans)? == 0 || s.rpm(pump)? == 0)))
+        })
+    }
+
+    /// Diagnostic, read-only: every fan channel's control mode, duty and speed.
+    fn fans(&mut self) -> Result<String, String> {
+        self.locked(|s| {
+            let mut out = String::from("ch  mode  command  output  rpm\n");
+            for ch in 0..7 {
+                let (mode, command) = (s.register(FAN_MODE_REG[ch], None)?, s.register(FAN_COMMAND_REG[ch], None)?);
+                let output = s.register(FAN_OUTPUT_REG[ch], None)?;
+                let rpm = s.rpm(ch)?;
+                out += &format!("{ch}   0x{mode:02X}  {command:3}      {output:3}     {rpm}\n");
+            }
+            Ok(out)
+        })
+    }
+
+    /// Puts the turbo channels in manual mode at their turbo duty. Returns what to restore:
+    /// (channel, mode, command) as the firmware had them.
+    fn turbo_on(&mut self) -> Result<Vec<(usize, u8, u8)>, String> {
+        self.locked(|s| {
+            let mut saved = Vec::new();
+            for &(ch, _) in TURBO {
+                saved.push((ch, s.register(FAN_MODE_REG[ch], None)?, s.register(FAN_COMMAND_REG[ch], None)?));
+            }
+            // A chip that reads back 0xFF is locked or absent; do not write to it.
+            if saved.iter().any(|&(_, mode, _)| mode == 0xFF) {
+                return Err("fan control registers unreadable".into());
+            }
+            for &(ch, duty) in TURBO {
+                s.register(FAN_MODE_REG[ch], Some(0))?; // manual mode
+                s.register(FAN_COMMAND_REG[ch], Some(duty))?;
+            }
+            Ok(saved)
+        })
+    }
+
+    /// Hands the channels back to the firmware's own fan curves.
+    fn turbo_off(&mut self, saved: &[(usize, u8, u8)]) -> Result<(), String> {
+        self.locked(|s| {
+            for &(ch, mode, command) in saved {
+                if ch < 7 {
+                    s.register(FAN_MODE_REG[ch], Some(mode))?;
+                    s.register(FAN_COMMAND_REG[ch], Some(command))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn read_raw(&mut self) -> Result<u8, String> {
         let (index, data) = (self.base + 5, self.base + 6);
         self.outb(index, 0x4E)?; // bank select register
@@ -615,12 +804,11 @@ static PROFILE: AtomicU8 = AtomicU8::new(0);
 /// Windows device path of the keyboard's raw HID interface, learned from OpenRGB.
 static KEYBOARD_PATH: Mutex<String> = Mutex::new(String::new());
 
-/// How far W, A, S and D are pressed, in 1/60 mm (about 240 at the bottom).
-static DEPTH: [AtomicU8; 4] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
-/// Matrix (row, column) of W, A, S, D on the Q6 HE, in the order of `KEYS_STICK`.
-const STICK_MATRIX: [(u8, u8); 4] = [(2, 2), (3, 1), (3, 2), (3, 3)];
-/// Whether the main loop wants key depths right now.
-static WANT_DEPTH: AtomicBool = AtomicBool::new(false);
+/// How far the active profile's analog keys are pressed, in 1/60 mm (about 240 at the
+/// bottom), in the order of `analog_keys`.
+static DEPTH: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
+/// Profile whose analog key depths the main loop wants right now (0 = none).
+static WANT_DEPTH: AtomicU8 = AtomicU8::new(0);
 
 /// Key travel in 1/60 mm (Keychron: `A9 30 row col`; byte 2 is a status, byte 6 the travel).
 fn query_depth(file: Handle, (row, col): (u8, u8)) -> Option<u8> {
@@ -687,9 +875,10 @@ fn watch_profile() {
                     // Between profile checks, follow the stick keys closely when asked to.
                     let until = Instant::now() + Duration::from_millis(250);
                     while Instant::now() < until {
-                        if WANT_DEPTH.load(Ordering::Relaxed) {
-                            for (slot, key) in DEPTH.iter().zip(STICK_MATRIX) {
-                                slot.store(query_depth(file, key).unwrap_or(0), Ordering::Relaxed);
+                        let keys = analog_keys(WANT_DEPTH.load(Ordering::Relaxed));
+                        if !keys.is_empty() {
+                            for (slot, key) in DEPTH.iter().zip(keys) {
+                                slot.store(query_depth(file, key.1).unwrap_or(0), Ordering::Relaxed);
                             }
                             sleep(Duration::from_millis(12));
                         } else {
@@ -920,6 +1109,13 @@ fn main() {
         ));
         return;
     }
+    if args.iter().any(|a| a == "--fans") {
+        match Sensor::open().and_then(|mut s| s.fans()) {
+            Ok(text) => say(&text),
+            Err(e) => say(&format!("error: {e}")),
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--once") {
         match Sensor::open().and_then(|mut s| s.read()) {
             Ok(Some(t)) => say(&format!("T_Sensor {t:.0} C  colour {:?}", Config::load(&config_path()).0.colour(t))),
@@ -951,6 +1147,17 @@ fn main() {
     let mut next_poll = started;
     let mut next_connect = started;
     let mut next_full = started;
+    // Turbo cooling: what to restore, also kept on disk so a restart can hand the fans back.
+    let turbo_file = path.with_extension("turbo");
+    let mut turbo_saved: Vec<(usize, u8, u8)> = std::fs::read_to_string(&turbo_file)
+        .map(|text| {
+            let n: Vec<u8> = text.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            n.chunks_exact(3).map(|c| (c[0] as usize, c[1], c[2])).collect()
+        })
+        .unwrap_or_default();
+    let mut turbo_restore = !turbo_saved.is_empty(); // left on by a previous run
+    let mut turbo_key_down = false;
+    let mut stopped_polls = 0u32;
     let mut fast = false;
     let mut pressed = [0.0f32; KEY_COUNT];
 
@@ -978,6 +1185,13 @@ fn main() {
                         Ok(s) => sensor = Some(s),
                         Err(e) => fail(e),
                     }
+                }
+                if let Some(Ok(Some((duty, stopped)))) = sensor.as_mut().map(Sensor::fan_status) {
+                    FAN_DUTY.store(duty, Ordering::Relaxed);
+                    FAN_DUTY_KNOWN.store(duty != 0xFF, Ordering::Relaxed);
+                    // Two stopped readings in a row, so one bad sample does not raise the alarm.
+                    stopped_polls = if stopped && duty != 0xFF { stopped_polls + 1 } else { 0 };
+                    FAN_FAULT.store(stopped_polls >= 2, Ordering::Relaxed);
                 }
                 match sensor.as_mut().map(Sensor::read) {
                     Some(Ok(t)) => t,
@@ -1019,15 +1233,42 @@ fn main() {
                 }
             }
         }
+        // F16 toggles turbo cooling on each new press.
+        // SAFETY: GetAsyncKeyState takes no pointers; the top bit means "currently down".
+        let down = config.turbo_key && unsafe { GetAsyncKeyState(0x7F) } < 0;
+        let toggled = down && !turbo_key_down;
+        turbo_key_down = down;
+        if (toggled || turbo_restore) && !demo {
+            let want = toggled && !TURBO_ON.load(Ordering::Relaxed);
+            if sensor.is_none() {
+                sensor = Sensor::open().map_err(&mut fail).ok();
+            }
+            let result = match (sensor.as_mut(), want) {
+                (Some(s), true) => s.turbo_on().map(|saved| turbo_saved = saved),
+                (Some(s), false) => s.turbo_off(&turbo_saved).map(|_| turbo_saved.clear()),
+                (None, _) => Err("turbo: sensor chip not available".into()),
+            };
+            match result {
+                Ok(()) => {
+                    turbo_restore = false;
+                    TURBO_ON.store(want, Ordering::Relaxed);
+                    let text: String = turbo_saved.iter().map(|(c, m, v)| format!("{c} {m} {v}\n")).collect();
+                    let _ = if text.is_empty() { std::fs::remove_file(&turbo_file) } else { std::fs::write(&turbo_file, text) };
+                }
+                Err(e) => fail(e),
+            }
+        }
         let on = config.keyboard && lights.is_some();
         // Follow key presses, and in the joystick profile the stick keys' depth.
         let typing = on
             && config.keys_reactive
             && poll_keys(&mut pressed, TICK.as_secs_f32() / config.press_fade.max(0.001));
-        let stick = on
-            && config.stick_reactive
-            && matches!((config.profile, PROFILE.load(Ordering::Relaxed)), (3, _) | (-1, 3));
-        WANT_DEPTH.store(stick, Ordering::Relaxed);
+        let shown = match config.profile {
+            -1 => PROFILE.load(Ordering::Relaxed),
+            forced => forced as u8,
+        };
+        let stick = on && config.stick_reactive && !analog_keys(shown).is_empty();
+        WANT_DEPTH.store(if stick { shown } else { 0 }, Ordering::Relaxed);
         fast = typing || stick;
         sleep(if on && (config.keys_reactive || stick) { TICK } else { FRAME });
     }

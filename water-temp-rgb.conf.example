@@ -32,6 +32,8 @@ marker = 255, 255, 255
 marker_brightness = 0.8
 # Colour of W, A, S, D while the joystick profile is active.
 stick = 150, 0, 255
+# Colour of the flight profile's analog keys (W, A, S, D, Q, E, Space, Left Ctrl) and its marker.
+flight = 255, 150, 0
 # 1 = W, A, S, D brighten with how far each key is pressed (joystick profile only); 0 = off.
 stick_reactive = 1
 # How strongly the keys around a pressed stick key take on its colour, 0 to 1 (0 = off).
@@ -42,6 +44,18 @@ press = 255, 255, 255
 press_brightness = 1.0
 # Seconds a key takes to fade back after release (0 = instant).
 press_fade = 0.2
+# 1 = the F row shows radiator fan speed, mirrored: F1 and F12 light at fan_bar_min percent
+# duty, filling inward to F4 and F9 at fan_bar_max. F5-F8 light in the turbo colour while
+# turbo cooling is on.
+fan_bar = 1
+fan_bar_min = 20
+fan_bar_max = 80
+fan_bar_colour = 255, 255, 255
+# 1 = F1-F12 blink red while the pump or the radiator fans read 0 RPM.
+fan_alarm = 1
+# 1 = F16 toggles turbo cooling; while it is on the key pulses in the `turbo` colour.
+turbo_key = 1
+turbo = 255, 0, 0
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1
