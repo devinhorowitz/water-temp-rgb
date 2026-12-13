@@ -1209,10 +1209,6 @@ impl Mouse {
         self.request(feature, 1, &[0x00, effect, r, g, b, 0, 0, 0, 0, 0, 0, 0, 0x01]).map(|_| ())
     }
 
-    /// Whether our colour is still in force (false after the mouse was off or re-paired).
-    fn holding(&self, feature: u8) -> bool {
-        self.request(feature, 5, &[0x00]).is_some_and(|r| r[1..3] == [0x03, 0x05])
-    }
 }
 
 impl Drop for Mouse {
@@ -1225,11 +1221,14 @@ impl Drop for Mouse {
     }
 }
 
-/// Background thread: keeps the mouse logo on `MOUSE_COLOUR`, sending only when it changes
-/// noticeably or the mouse has lost it.
+/// Background thread: keeps the mouse logo on `MOUSE_COLOUR`. The colour is sent when it
+/// changes noticeably and otherwise repeated every ten seconds: after the mouse has idled or
+/// slept it plays its own effect again while still reporting software control, so there is
+/// no way to ask whether the colour is still showing.
 fn watch_mouse() {
     let mut mouse: Option<(Mouse, (u8, u8))> = None;
     let mut shown: Option<[u8; 3]> = None;
+    let mut sent = Instant::now();
     loop {
         sleep(POLL);
         let wanted = MOUSE_COLOUR.load(Ordering::Relaxed);
@@ -1246,7 +1245,8 @@ fn watch_mouse() {
             continue;
         };
         let changed = shown.is_none_or(|old| (0..3).any(|c| old[c].abs_diff(colour[c]) >= 8));
-        if changed || !m.holding(lighting.0) {
+        if changed || sent.elapsed() >= Duration::from_secs(10) {
+            sent = Instant::now();
             match m.show(*lighting, colour) {
                 Some(()) => shown = Some(colour),
                 None => mouse = None, // reopen and retry on a later pass
