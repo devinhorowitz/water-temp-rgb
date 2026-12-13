@@ -105,6 +105,15 @@ claude_colour = 255, 110, 0
 # has finished: the key glows (swelling if it is waiting), and a tap opens that session in
 # the Claude app. With Num Lock on the keys type as usual. 0 = off.
 claude_keys = 1
+# Where those lights sit, as LED numbers (`--keys` lists every LED of every device by name).
+# The ring runs clockwise; the three session keys also need their Windows key codes.
+claude_ring = 58, 59, 60, 77, 93, 92, 91, 75
+claude_slot_leds = 38, 39, 40
+claude_slot_keys = 111, 106, 109
+# 0 = run without the water sensor (no admin rights or driver needed): colours follow
+# `fixed_temp`, and turbo, the fan bar and the fan alarm are off. For a PC without a loop.
+sensor = 1
+fixed_temp = 38
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1
@@ -163,6 +172,11 @@ struct Config {
     claude: bool,
     claude_colour: [f32; 3],
     claude_keys: bool,
+    claude_ring: Vec<usize>,
+    claude_slot_leds: [usize; 3],
+    claude_slot_keys: [u32; 3],
+    sensor: bool,
+    fixed_temp: f32,
     turbo_key: bool,
     fan_bar: bool,
     fan_alarm: bool,
@@ -208,6 +222,11 @@ impl Config {
             claude: false,
             claude_colour: [0.0; 3],
             claude_keys: false,
+            claude_ring: Vec::new(),
+            claude_slot_leds: [usize::MAX; 3],
+            claude_slot_keys: [0; 3],
+            sensor: true,
+            fixed_temp: 38.0,
             turbo_key: false,
             fan_bar: false,
             fan_alarm: false,
@@ -277,6 +296,11 @@ impl Config {
                 Some(("fan_bar_max", [v])) => { self.fan_bar_max = v.clamp(0.0, 100.0); true }
                 Some(("fan_bar_colour", [r, g, b])) => { self.fan_bar_colour = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("claude", [v])) => { self.claude = *v != 0.0; true }
+                Some(("claude_ring", v)) if (1..=32).contains(&v.len()) => { self.claude_ring = v.iter().map(|x| *x as usize).collect(); true }
+                Some(("claude_slot_leds", [a, b, c])) => { self.claude_slot_leds = [*a, *b, *c].map(|x| x as usize); true }
+                Some(("claude_slot_keys", [a, b, c])) => { self.claude_slot_keys = [*a, *b, *c].map(|x| x.clamp(0.0, 255.0) as u32); true }
+                Some(("sensor", [v])) => { self.sensor = *v != 0.0; true }
+                Some(("fixed_temp", [v])) => { self.fixed_temp = v.clamp(0.0, 100.0); true }
                 Some(("claude_keys", [v])) => { self.claude_keys = *v != 0.0; true }
                 Some(("claude_colour", [r, g, b])) => { self.claude_colour = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("turbo_key", [v])) => { self.turbo_key = *v != 0.0; true }
@@ -373,6 +397,41 @@ impl Config {
         dim(self.wave(t, seconds, pos), self.brightness)
     }
 
+    /// Lays the Claude Code activity lights over a key's usual colour.
+    fn claude_lights(&self, mut base: [u8; 3], led: usize, seconds: f32) -> [u8; 3] {
+        if !self.claude {
+            return base;
+        }
+        let orange = dim(self.claude_colour, self.marker_brightness);
+        let blend = |base: [u8; 3], mix: f32| [0, 1, 2].map(|c| (base[c] as f32 + (orange[c] as f32 - base[c] as f32) * mix) as u8);
+        // Waiting for the user: a slow swell.
+        let swell = 0.5 - 0.5 * (std::f32::consts::TAU * seconds * 0.9).cos();
+        if let Some(place) = self.claude_ring.iter().position(|&k| k == led) {
+            // Each of the three looks has its own level that eases in and out, so the ring
+            // cross-fades with the key's usual colour and between looks.
+            let [working, waiting, done] = [0, 1, 2].map(|i| CLAUDE[i].load(Ordering::Relaxed) as f32 / 255.0);
+            // Working: a comet circles, easing in ahead of its head and trailing off behind.
+            let keys = self.claude_ring.len() as f32;
+            let behind = (seconds * 5.0 - place as f32).rem_euclid(keys);
+            let tail = (keys - 1.0).min(3.5).max(0.5);
+            let comet = if behind > keys - 1.0 { behind - (keys - 1.0) } else { (1.0 - behind / tail).max(0.0) };
+            base = blend(base, (working * comet).max(waiting * swell).max(done));
+        }
+        if let (true, Some(slot)) = (self.claude_keys, self.claude_slot_leds.iter().position(|&k| k == led)) {
+            let level = SLOT_LEVEL[slot].load(Ordering::Relaxed) as f32 / 255.0;
+            // A session waiting on the user swells; a finished one glows steadily.
+            let waiting = SLOT_KIND[slot].load(Ordering::Relaxed) == 2;
+            base = blend(base, level * if waiting { 0.25 + 0.75 * swell } else { 1.0 });
+        }
+        base
+    }
+
+    /// Colour of one LED of a keyboard whose layout the program does not know: the water
+    /// colour everywhere, with the Claude Code lights on top.
+    fn plain_key(&self, t: f32, seconds: f32, led: usize) -> [u8; 3] {
+        self.claude_lights(self.ripple(t, seconds, led, 0), led, seconds)
+    }
+
     /// Colour of one keyboard LED, by its index in the Q6 HE's LED order.
     fn key(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 8], pressed: f32) -> [u8; 3] {
         if let Some(percent) = on_battery() {
@@ -400,27 +459,7 @@ impl Config {
             return [0, 1, 2].map(|c| (base[c] as f32 + (target[c] as f32 - base[c] as f32) * pressed.max(0.0)) as u8);
         }
         let mut base = self.key_base(t, seconds, led, profile, depth);
-        if let (true, Some(place)) = (self.claude, KEYS_RING.iter().position(|&k| k == led)) {
-            // Each of the three looks has its own level that eases in and out, so the ring
-            // cross-fades with the key's usual colour and between looks.
-            let [working, waiting, done] = [0, 1, 2].map(|i| CLAUDE[i].load(Ordering::Relaxed) as f32 / 255.0);
-            // Working: a comet circles, easing in ahead of its head and trailing off behind.
-            let behind = (seconds * 5.0 - place as f32).rem_euclid(8.0);
-            let comet = if behind > 7.0 { behind - 7.0 } else { (1.0 - behind / 3.5).max(0.0) };
-            // Waiting for the user: the whole ring swells and fades.
-            let swell = 0.5 - 0.5 * (std::f32::consts::TAU * seconds * 0.9).cos();
-            let mix = (working * comet).max(waiting * swell).max(done);
-            let ring = dim(self.claude_colour, self.marker_brightness);
-            base = [0, 1, 2].map(|c| (base[c] as f32 + (ring[c] as f32 - base[c] as f32) * mix) as u8);
-        }
-        if let (true, Some(slot)) = (self.claude && self.claude_keys, KEYS_SLOT.iter().position(|&k| k == led)) {
-            let level = SLOT_LEVEL[slot].load(Ordering::Relaxed) as f32 / 255.0;
-            // A session waiting on the user swells; a finished one glows steadily.
-            let swell = 0.5 - 0.5 * (std::f32::consts::TAU * seconds * 0.9).cos();
-            let mix = level * if SLOT_KIND[slot].load(Ordering::Relaxed) == 2 { 0.25 + 0.75 * swell } else { 1.0 };
-            let glow = dim(self.claude_colour, self.marker_brightness);
-            base = [0, 1, 2].map(|c| (base[c] as f32 + (glow[c] as f32 - base[c] as f32) * mix) as u8);
-        }
+        base = self.claude_lights(base, led, seconds);
         // In the analog profiles the analog keys show their depth instead.
         let analog = self.stick_reactive && analog_keys(profile).iter().any(|k| k.0 == led);
         if pressed <= 0.0 || analog {
@@ -541,11 +580,6 @@ fn dim(c: [f32; 3], brightness: f32) -> [u8; 3] {
 // Keychron Q6 HE (ANSI) LED order as OpenRGB reports it: six rows, left to right.
 const KEY_COUNT: usize = 108;
 const KEY_ROWS: [usize; 6] = [0, 20, 41, 62, 78, 95];
-/// The numpad keys around 5, clockwise from 7: 7 8 9 6 3 2 1 4.
-const KEYS_RING: [usize; 8] = [58, 59, 60, 77, 93, 92, 91, 75];
-/// Numpad / * -: one waiting or finished Claude session each.
-const KEYS_SLOT: [usize; 3] = [38, 39, 40];
-const SLOT_CODES: [u32; 3] = [0x6F, 0x6A, 0x6D];
 /// Esc, Enter, Up, Left, Down, Right.
 const KEYS_RED: [usize; 6] = [0, 74, 90, 103, 104, 105];
 /// F5-F8, the three keys by the knob, `, Backspace, Ins/Home/PgUp, Tab, \, Del/End/PgDn,
@@ -1247,12 +1281,14 @@ static SLOTS: Mutex<[Option<(std::path::PathBuf, String)>; 3]> = Mutex::new([Non
 static SLOT_KIND: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
 static SLOT_LEVEL: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
 static CLAUDE_KEYS: AtomicBool = AtomicBool::new(false);
+/// Windows key codes of the three session keys, from the config.
+static SLOT_VK: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
 /// Background thread: while Num Lock is off, claims numpad / * - for the slots that hold a
 /// session, and on a tap asks the Claude app to open it. The link is opened with the shell's
 /// ordinary rights, not this program's.
 fn watch_slot_keys() {
-    let mut held = [false; 3];
+    let mut held = [0u32; 3]; // the key code claimed for each slot, 0 = none
     loop {
         sleep(Duration::from_millis(30));
         // SAFETY: plain calls; `msg` is a valid MSG-sized buffer and no window is involved.
@@ -1271,12 +1307,16 @@ fn watch_slot_keys() {
             }
             let armed = CLAUDE_KEYS.load(Ordering::Relaxed) && GetKeyState(0x90) & 1 == 0;
             for slot in 0..3 {
-                let want = armed && SLOT_KIND[slot].load(Ordering::Relaxed) != 0;
-                if want && !held[slot] {
-                    held[slot] = RegisterHotKey(std::ptr::null_mut(), slot as i32, 0x4000, SLOT_CODES[slot]) != 0;
-                } else if !want && held[slot] {
-                    UnregisterHotKey(std::ptr::null_mut(), slot as i32);
-                    held[slot] = false;
+                let code = SLOT_VK[slot].load(Ordering::Relaxed);
+                let want = if armed && SLOT_KIND[slot].load(Ordering::Relaxed) != 0 { code } else { 0 };
+                if want != held[slot] {
+                    if held[slot] != 0 {
+                        UnregisterHotKey(std::ptr::null_mut(), slot as i32);
+                        held[slot] = 0;
+                    }
+                    if want != 0 && RegisterHotKey(std::ptr::null_mut(), slot as i32, 0x4000, want) != 0 {
+                        held[slot] = want;
+                    }
                 }
             }
         }
@@ -1541,8 +1581,8 @@ fn watch_mouse() {
 // ---------------------------------------------------------------- OpenRGB client
 struct Lights {
     stream: TcpStream,
-    /// (device index, LED count, is the keyboard)
-    devices: Vec<(u32, u16, bool)>,
+    /// (device index, LED count, kind: 0 light strip, 1 the Q6 HE, 2 another keyboard)
+    devices: Vec<(u32, u16, u8)>,
     /// When direct mode was last requested.
     asserted: Instant,
     /// Effect numbers of the keyboard's own (non-direct) lighting modes.
@@ -1595,8 +1635,8 @@ impl<'a> Cur<'a> {
     }
 }
 
-/// Returns (name, location, LED count) from a controller description.
-fn parse_controller(blob: &[u8]) -> Option<(String, String, u16, Vec<u32>)> {
+/// Returns (name, location, LED count, own effects, LED names) from a controller description.
+fn parse_controller(blob: &[u8]) -> Option<(String, String, u16, Vec<u32>, Vec<String>)> {
     let mut c = Cur(blob);
     c.take(8)?; // data size, device type
     let name = c.string()?;
@@ -1624,7 +1664,17 @@ fn parse_controller(blob: &[u8]) -> Option<(String, String, u16, Vec<u32>)> {
         let matrix = c.u16()? as usize;
         c.take(matrix)?;
     }
-    Some((name, location, c.u16()?, effects))
+    let leds = c.u16()?;
+    // LED names follow; a description cut short still gives the count.
+    let mut names = Vec::new();
+    for _ in 0..leds {
+        let Some(led) = c.string() else { break };
+        names.push(led);
+        if c.take(4).is_none() {
+            break;
+        }
+    }
+    Some((name, location, leds, effects, names))
 }
 
 impl Lights {
@@ -1640,11 +1690,14 @@ impl Lights {
         let mut own_effects = Vec::new();
         for i in 0..count.min(64) {
             send(&mut s, i, 1, &[])?; // controller data
-            if let Some((name, location, leds, effects)) = parse_controller(&reply(&mut s, 1)?) {
-                let keyboard = name.contains(KEYBOARD_NAME_FILTER) && leds as usize == KEY_COUNT;
-                if (name.contains(DEVICE_NAME_FILTER) || (keyboard && with_keyboard)) && leds > 0 {
+            if let Some((name, location, leds, effects, _)) = parse_controller(&reply(&mut s, 1)?) {
+                // A Keychron with the Q6 HE's LED count gets the full layout; any other
+                // Keychron is lit plainly.
+                let any_keyboard = name.contains(KEYBOARD_NAME_FILTER);
+                let keyboard = any_keyboard && leds as usize == KEY_COUNT;
+                if (name.contains(DEVICE_NAME_FILTER) || (any_keyboard && with_keyboard)) && leds > 0 {
                     send(&mut s, i, 1100, &[])?; // switch to direct ("custom") mode
-                    devices.push((i, leds, keyboard));
+                    devices.push((i, leds, if keyboard { 1 } else if any_keyboard { 2 } else { 0 }));
                     if keyboard {
                         own_effects = effects;
                     }
@@ -1672,8 +1725,8 @@ impl Lights {
         // Notice that and ask for direct mode again.
         let effect = EFFECT.load(Ordering::Relaxed) as u32;
         if self.own_effects.contains(&effect) && self.asserted.elapsed() > Duration::from_secs(1) {
-            for &(device, _, keyboard) in &self.devices {
-                if keyboard {
+            for &(device, _, kind) in &self.devices {
+                if kind == 1 {
                     send(&mut self.stream, device, 1100, &[])?;
                 }
             }
@@ -1681,26 +1734,51 @@ impl Lights {
         }
         let depth = DEPTH.each_ref().map(|d| d.load(Ordering::Relaxed) as f32 / 230.0);
         let mut stick = 0;
-        for &(device, leds, keyboard) in &self.devices {
-            if keyboard_only && !keyboard {
+        for &(device, leds, kind) in &self.devices {
+            if keyboard_only && kind == 0 {
                 continue;
             }
+            let keyboard = kind == 1;
             let mut p = Vec::with_capacity(6 + leds as usize * 4);
             p.extend_from_slice(&(6 + leds as u32 * 4).to_le_bytes());
             p.extend_from_slice(&leds.to_le_bytes());
             for led in 0..leds as usize {
                 let [r, g, b] = if keyboard {
                     config.key(t, seconds, led, profile, depth, pressed[led])
+                } else if kind == 2 {
+                    config.plain_key(t, seconds, led)
                 } else {
                     config.ripple(t, seconds, led, stick)
                 };
                 p.extend_from_slice(&[r, g, b, 0]);
             }
             send(&mut self.stream, device, 1050, &p)?; // update LEDs
-            stick += usize::from(!keyboard);
+            stick += usize::from(kind == 0);
         }
         Ok(())
     }
+}
+
+/// Every device OpenRGB offers, with each LED's number and name: what `claude_ring` and
+/// `claude_slot_leds` in the config refer to.
+fn list_leds() -> std::io::Result<String> {
+    let mut s = TcpStream::connect(OPENRGB_ADDR)?;
+    s.set_read_timeout(Some(Duration::from_secs(3)))?;
+    send(&mut s, 0, 50, b"water-temp-rgb\0")?;
+    send(&mut s, 0, 0, &[])?;
+    let count = reply(&mut s, 0)?;
+    let count = u32::from_le_bytes(count.get(..4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+    let mut text = String::new();
+    for i in 0..count.min(64) {
+        send(&mut s, i, 1, &[])?;
+        if let Some((name, _, leds, _, names)) = parse_controller(&reply(&mut s, 1)?) {
+            text += &format!("{name}: {leds} LEDs\n");
+            for (led, key) in names.iter().enumerate() {
+                text += &format!("  {led:3}  {key}\n");
+            }
+        }
+    }
+    Ok(text)
 }
 
 // ---------------------------------------------------------------- main
@@ -1745,6 +1823,10 @@ fn main() {
             Ok(text) => say(&text),
             Err(e) => say(&format!("error: {e}")),
         }
+        return;
+    }
+    if args.iter().any(|a| a == "--keys") {
+        say(&list_leds().unwrap_or_else(|e| format!("OpenRGB: {e}")));
         return;
     }
     if args.iter().any(|a| a == "--profile") {
@@ -1836,6 +1918,10 @@ fn main() {
             let reading = if demo {
                 sweep = if sweep < 52.0 { sweep + 0.5 } else { 32.0 };
                 Some(sweep)
+            } else if !config.sensor {
+                FAN_DUTY_KNOWN.store(false, Ordering::Relaxed);
+                FAN_FAULT.store(false, Ordering::Relaxed);
+                Some(config.fixed_temp)
             } else {
                 if sensor.is_none() {
                     match Sensor::open() {
@@ -1912,10 +1998,10 @@ fn main() {
         }
         // F16 toggles turbo cooling on each new press.
         // SAFETY: GetAsyncKeyState takes no pointers; the top bit means "currently down".
-        let down = config.turbo_key && unsafe { GetAsyncKeyState(0x7F) } < 0;
+        let down = config.turbo_key && config.sensor && unsafe { GetAsyncKeyState(0x7F) } < 0;
         let toggled = down && !turbo_key_down;
         turbo_key_down = down;
-        if (toggled || turbo_restore) && !demo {
+        if (toggled || turbo_restore) && !demo && config.sensor {
             let want = toggled && !TURBO_ON.load(Ordering::Relaxed);
             if sensor.is_none() {
                 sensor = Sensor::open().map_err(&mut fail).ok();
@@ -1952,6 +2038,9 @@ fn main() {
                 (level > 0 && level < 255) || (level > 0 && SLOT_KIND[i].load(Ordering::Relaxed) == 2)
             });
         CLAUDE_KEYS.store(config.claude && config.claude_keys, Ordering::Relaxed);
+        for slot in 0..3 {
+            SLOT_VK[slot].store(config.claude_slot_keys[slot], Ordering::Relaxed);
+        }
         sleep(if on && (config.keys_reactive || stick) { TICK } else { FRAME });
     }
 }

@@ -82,6 +82,15 @@ claude_colour = 255, 110, 0
 # has finished: the key glows (swelling if it is waiting), and a tap opens that session in
 # the Claude app. With Num Lock on the keys type as usual. 0 = off.
 claude_keys = 1
+# Where those lights sit, as LED numbers (`--keys` lists every LED of every device by name).
+# The ring runs clockwise; the three session keys also need their Windows key codes.
+claude_ring = 58, 59, 60, 77, 93, 92, 91, 75
+claude_slot_leds = 38, 39, 40
+claude_slot_keys = 111, 106, 109
+# 0 = run without the water sensor (no admin rights or driver needed): colours follow
+# `fixed_temp`, and turbo, the fan bar and the fan alarm are off. For a PC without a loop.
+sensor = 1
+fixed_temp = 38
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1

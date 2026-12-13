@@ -107,6 +107,28 @@ nothing starts with this program's rights, and only an id of the app's own form 
 ever put in it. The hook records that id from `CLAUDE_CODE_HOST_SESSION_ID`; sessions
 started in a terminal have none, so they show on the ring but take no key.
 
+## On another PC (no water loop, another keyboard)
+
+The Claude Code lights work on their own. On a PC with no loop:
+
+1. Install OpenRGB, turn on its SDK server (port 6742), and check that it lists the keyboard.
+2. Build the program (`cargo build --release`) and copy `water-temp-rgb.conf.example` next to
+   the exe as `water-temp-rgb.conf`.
+3. In the config set `sensor = 0`. The program then needs no admin rights and no driver; it
+   never touches the sensor chip, and turbo, the fan bar and the fan alarm are off. Colours
+   follow `fixed_temp`. Start it at login from a plain shortcut in the Startup folder.
+4. Run `water-temp-rgb.exe --keys`. It lists every LED of every device by number and name.
+   Put the numbers of the keys you want in `claude_ring` (clockwise) and `claude_slot_leds`,
+   and the Windows key codes of the three session keys in `claude_slot_keys` (numpad `/ * -`
+   are 111, 106, 109).
+5. Merge `claude-hooks.example.json` into `~/.claude/settings.json`, with the exe's real path.
+
+A Keychron keyboard other than the Q6 HE is lit plainly: one colour with the ripple, plus the
+Claude lights. The zones, profile markers, press highlight and analog features are specific
+to the Q6 HE. On a laptop set `ups = 0`, or the lights turn to the battery display whenever
+it is unplugged. Whether OpenRGB can drive a given keyboard is up to OpenRGB; this path has
+only been tested on the Q6 HE with the ring moved to other keys.
+
 ## UPS battery display
 
 With `ups = 1` the program asks Windows (`GetSystemPowerStatus`) whether the PC is running on
