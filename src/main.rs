@@ -40,6 +40,18 @@ ripple_period = 5
 # Wavelength in LEDs (a stick has 10).
 ripple_length = 10
 
+# UPS: 1 = while the PC runs on battery, everything switches to a battery display. F1-F12
+# become a gauge that empties from the outside toward the middle, green when full through
+# yellow to red, while the other rows lose their colour one by one from the bottom. The
+# keyboard cannot switch single keys off, so empty keys show white. The memory and mouse
+# show the gauge's colour.
+ups = 1
+# Charge (percent) at which the gauge is fully red. Below it the whole keyboard dims and the
+# last two gauge keys blink.
+ups_red = 20
+# For a preview: pretend to be on battery at this charge, 0 to 100. -1 = off.
+ups_test = -1
+
 # Mouse (Logitech PRO 2 LIGHTSPEED): 1 = its logo shows the water colour. The colour is only
 # sent when it changes noticeably, to spare the battery.
 mouse = 1
@@ -124,6 +136,9 @@ struct Config {
     ripple_hue: f32,
     ripple_period: f32,
     ripple_length: f32,
+    ups: bool,
+    ups_red: f32,
+    ups_test: f32,
     mouse: bool,
     mouse_brightness: f32,
     keyboard: bool,
@@ -163,6 +178,9 @@ impl Config {
             ripple_hue: 0.0,
             ripple_period: 1.0,
             ripple_length: 1.0,
+            ups: false,
+            ups_red: 20.0,
+            ups_test: -1.0,
             mouse: false,
             mouse_brightness: 0.0,
             keyboard: false,
@@ -224,6 +242,9 @@ impl Config {
                 Some(("press", [r, g, b])) => { self.press = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("stick_glow", [v])) => { self.stick_glow = v.clamp(0.0, 1.0); true }
                 Some(("stick_reactive", [v])) => { self.stick_reactive = *v != 0.0; true }
+                Some(("ups", [v])) => { self.ups = *v != 0.0; true }
+                Some(("ups_red", [v])) => { self.ups_red = v.clamp(1.0, 90.0); true }
+                Some(("ups_test", [v])) => { self.ups_test = v.clamp(-1.0, 100.0); true }
                 Some(("mouse", [v])) => { self.mouse = *v != 0.0; true }
                 Some(("mouse_brightness", [v])) => { self.mouse_brightness = v.clamp(0.0, 1.0); true }
                 Some(("keyboard", [v])) => { self.keyboard = *v != 0.0; true }
@@ -305,14 +326,61 @@ impl Config {
         self.scale(t + self.ripple_hue * hue).map(|v| v * gain)
     }
 
+    /// Battery display colour for `percent` charge: green when full, yellow half-way to
+    /// `ups_red`, red at and below it.
+    fn battery(&self, percent: f32) -> [f32; 3] {
+        let f = ((percent - self.ups_red) / (100.0 - self.ups_red)).clamp(0.0, 1.0);
+        if f > 0.5 {
+            [255.0 * (1.0 - f) * 2.0, 220.0, 0.0]
+        } else {
+            [255.0, 220.0 * f * 2.0, 0.0]
+        }
+    }
+
+    /// Brightness factor of the battery display: a slow pulse, a blink once charge is low.
+    fn battery_beat(&self, percent: f32, seconds: f32) -> f32 {
+        if percent <= self.ups_red {
+            if (seconds * 2.0).fract() < 0.5 { 1.0 } else { 0.1 }
+        } else {
+            0.75 + 0.25 * (std::f32::consts::TAU * seconds / 3.0).sin()
+        }
+    }
+
     /// Colour of one memory LED. `led` counts along the stick, `stick` across.
     fn ripple(&self, t: f32, seconds: f32, led: usize, stick: usize) -> [u8; 3] {
+        if let Some(percent) = on_battery() {
+            return dim(self.battery(percent), self.brightness * self.battery_beat(percent, seconds));
+        }
         let pos = led as f32 / self.ripple_length + stick as f32 * 0.25;
         dim(self.wave(t, seconds, pos), self.brightness)
     }
 
     /// Colour of one keyboard LED, by its index in the Q6 HE's LED order.
     fn key(&self, t: f32, seconds: f32, led: usize, profile: u8, depth: [f32; 8], pressed: f32) -> [u8; 3] {
+        if let Some(percent) = on_battery() {
+            // Battery display. The keyboard keeps only each key's hue and saturation and
+            // lights every key at one board-wide brightness, so a key sent black shows plain
+            // white: "off" below means white. The F row is the gauge: six mirrored pairs, the
+            // outermost going white first and F6/F7 last. The other rows keep their usual
+            // colours until they go white one by one, bottom row first; all are white at the
+            // red threshold, below which the whole board dims (see `KEYBOARD_DIM`) and the
+            // middle pair blinks between red and white.
+            let base = if (1..=12).contains(&led) {
+                let from_centre = if led <= 6 { 6 - led } else { led - 7 } as f32;
+                let lit = if from_centre == 0.0 {
+                    percent > self.ups_red || (seconds * 2.0).fract() < 0.5
+                } else {
+                    percent / 100.0 * 6.0 - from_centre > 0.5
+                };
+                if lit { dim(self.battery(percent), self.marker_brightness) } else { [0, 0, 0] }
+            } else {
+                let left = ((percent - self.ups_red) / (100.0 - self.ups_red)).clamp(0.0, 1.0);
+                let row = KEY_ROWS.iter().rposition(|&start| led >= start).unwrap_or(0) as f32;
+                if left * 6.0 > row { self.key_base(t, seconds, led, profile, depth) } else { [0, 0, 0] }
+            };
+            let target = dim(self.press, self.press_brightness);
+            return [0, 1, 2].map(|c| (base[c] as f32 + (target[c] as f32 - base[c] as f32) * pressed.max(0.0)) as u8);
+        }
         let base = self.key_base(t, seconds, led, profile, depth);
         // In the analog profiles the analog keys show their depth instead.
         let analog = self.stick_reactive && analog_keys(profile).iter().any(|k| k.0 == led);
@@ -411,6 +479,20 @@ impl Config {
 /// millimetre.
 fn press(depth: f32) -> f32 {
     (depth * 2.0).clamp(0.0, 1.0).sqrt()
+}
+
+/// Board-wide keyboard brightness wanted, in percent of its normal setting; 255 = leave it alone.
+static KEYBOARD_DIM: AtomicU8 = AtomicU8::new(255);
+
+/// UPS charge in percent while the PC runs on battery; 255 while on mains power.
+static UPS_PERCENT: AtomicU8 = AtomicU8::new(255);
+
+/// The UPS charge if the battery display should be showing.
+fn on_battery() -> Option<f32> {
+    match UPS_PERCENT.load(Ordering::Relaxed) {
+        255 => None,
+        percent => Some(percent as f32),
+    }
 }
 
 fn dim(c: [f32; 3], brightness: f32) -> [u8; 3] {
@@ -542,6 +624,30 @@ extern "system" {
     fn CreateEventW(attrs: *const c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
     fn GetOverlappedResult(file: Handle, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
     fn CancelIo(file: Handle) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PowerStatus {
+    ac_line: u8, // 0 = on battery, 1 = on mains, 255 = unknown
+    battery_flag: u8,
+    battery_percent: u8, // 255 = unknown
+    system_flag: u8,
+    life_time: u32,
+    full_life_time: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemPowerStatus(status: *mut PowerStatus) -> i32;
+}
+
+/// UPS charge in percent if Windows reports the PC is running on battery.
+fn battery_power() -> Option<u8> {
+    let mut status = PowerStatus::default();
+    // SAFETY: `status` is a valid, correctly laid out SYSTEM_POWER_STATUS.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    (ok && status.ac_line == 0 && status.battery_percent <= 100).then_some(status.battery_percent)
 }
 
 #[link(name = "user32")]
@@ -902,7 +1008,8 @@ fn query_effect(file: Handle) -> Option<u8> {
     Some(query(file, &[0x08, 0x03, 0x02])?[3])
 }
 
-/// Background thread: keeps `PROFILE` current. Read-only; never changes keyboard settings.
+/// Background thread: keeps `PROFILE` current, and applies `KEYBOARD_DIM`. The brightness
+/// change is not saved to the keyboard's memory; replugging the keyboard undoes it.
 fn watch_profile() {
     loop {
         let path = KEYBOARD_PATH.lock().map(|p| p.clone()).unwrap_or_default();
@@ -913,9 +1020,36 @@ fn watch_profile() {
                 CreateFileW(wide(&path).as_ptr(), 0xC000_0000, 3, std::ptr::null(), 3, 0, std::ptr::null_mut())
             };
             if !file.is_null() && file as isize != -1 {
+                let mut applied = 255u8;
+                let mut normal: Option<u8> = None;
                 while let (Some(profile), Some(effect)) = (query_profile(file), query_effect(file)) {
                     PROFILE.store(profile, Ordering::Relaxed);
                     EFFECT.store(effect, Ordering::Relaxed);
+                    let want = KEYBOARD_DIM.load(Ordering::Relaxed);
+                    if want != applied {
+                        // VIA: 08 = get value, 07 = set value; channel 3 = RGB matrix, value 1 = brightness.
+                        if normal.is_none() {
+                            normal = query(file, &[0x08, 0x03, 0x01]).map(|r| r[3]);
+                        }
+                        if let Some(full) = normal {
+                            let value = if want == 255 { full } else { (full as u32 * want.min(100) as u32 / 100).max(3) as u8 };
+                            if query(file, &[0x07, 0x03, 0x01, value]).is_some() {
+                                // The keyboard reads back one step under what was set; when
+                                // restoring, make up the difference so repeats do not creep.
+                                if want == 255 {
+                                    if let Some(got) = query(file, &[0x08, 0x03, 0x01]).map(|r| r[3]) {
+                                        if got < full {
+                                            query(file, &[0x07, 0x03, 0x01, full.saturating_add(full - got)]);
+                                        }
+                                    }
+                                }
+                                applied = want;
+                                if want == 255 {
+                                    normal = None;
+                                }
+                            }
+                        }
+                    }
                     // Between profile checks, follow the stick keys closely when asked to.
                     let until = Instant::now() + Duration::from_millis(250);
                     while Instant::now() < until {
@@ -1433,8 +1567,25 @@ fn main() {
             }
         }
 
+        // UPS: checked every pass (a cheap call), so a power cut shows within a moment.
+        let battery = match config.ups_test {
+            test if test >= 0.0 => Some(test as u8),
+            _ if config.ups => battery_power(),
+            _ => None,
+        };
+        UPS_PERCENT.store(battery.unwrap_or(255), Ordering::Relaxed);
+        // In the last stretch the whole keyboard dims: full at `ups_red`, a tenth when empty.
+        let dimmed = match battery {
+            Some(percent) if (percent as f32) < config.ups_red => (10.0 + 90.0 * percent as f32 / config.ups_red) as u8,
+            _ => 255,
+        };
+        KEYBOARD_DIM.store(dimmed, Ordering::Relaxed);
         if let Some(t) = smoothed {
-            let [r, g, b] = dim(config.scale(t), config.mouse_brightness);
+            let mouse_colour = match battery {
+                Some(percent) => config.battery(percent as f32),
+                None => config.scale(t),
+            };
+            let [r, g, b] = dim(mouse_colour, config.mouse_brightness);
             let packed = 1 << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
             MOUSE_COLOUR.store(if config.mouse { packed } else { 0 }, Ordering::Relaxed);
             if lights.is_none() && now >= next_connect {
@@ -1498,7 +1649,7 @@ fn main() {
         };
         let stick = on && config.stick_reactive && !analog_keys(shown).is_empty();
         WANT_DEPTH.store(if stick { shown } else { 0 }, Ordering::Relaxed);
-        fast = typing || stick;
+        fast = typing || stick || battery.is_some();
         sleep(if on && (config.keys_reactive || stick) { TICK } else { FRAME });
     }
 }

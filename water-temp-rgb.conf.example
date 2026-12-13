@@ -17,6 +17,18 @@ ripple_period = 5
 # Wavelength in LEDs (a stick has 10).
 ripple_length = 10
 
+# UPS: 1 = while the PC runs on battery, everything switches to a battery display. F1-F12
+# become a gauge that empties from the outside toward the middle, green when full through
+# yellow to red, while the other rows lose their colour one by one from the bottom. The
+# keyboard cannot switch single keys off, so empty keys show white. The memory and mouse
+# show the gauge's colour.
+ups = 1
+# Charge (percent) at which the gauge is fully red. Below it the whole keyboard dims and the
+# last two gauge keys blink.
+ups_red = 20
+# For a preview: pretend to be on battery at this charge, 0 to 100. -1 = off.
+ups_test = -1
+
 # Mouse (Logitech PRO 2 LIGHTSPEED): 1 = its logo shows the water colour. The colour is only
 # sent when it changes noticeably, to spare the battery.
 mouse = 1

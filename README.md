@@ -70,6 +70,24 @@ lights and is never stored or sent. Fn and numpad Enter cannot be told apart thi
 not light.
 The zone key lists are constants in `src/main.rs` (`KEYS_RED`, `KEYS_BLACK`, ...).
 
+## UPS battery display
+
+With `ups = 1` the program asks Windows (`GetSystemPowerStatus`) whether the PC is running on
+battery; a USB-connected UPS appears there as a battery. While it is, the usual display is
+replaced:
+
+- F1-F12 become a gauge of six mirrored pairs that empties from the outside toward F6/F7,
+  green when full through yellow to red at `ups_red` percent.
+- The other rows lose their colour one at a time from the bottom.
+- Below `ups_red` the whole keyboard dims with the remaining charge and F6/F7 blink.
+- The memory and mouse show the gauge's colour.
+
+The Q6 HE's firmware keeps only each key's hue and saturation and lights every key at one
+board-wide brightness, so single keys cannot be dimmed or switched off: a key sent black shows
+white. "Empty" keys are therefore white, and the final dimming changes the board-wide
+brightness over raw HID (VIA value 3/1), without saving it to the keyboard. `ups_test` previews
+the display at a given charge.
+
 ## Mouse (Logitech PRO 2 LIGHTSPEED)
 
 With `mouse = 1` the mouse's logo shows the water colour. The program finds the LIGHTSPEED
