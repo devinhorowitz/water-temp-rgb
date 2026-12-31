@@ -70,7 +70,8 @@ fan_bar_max = 80
 fan_bar_colour = 255, 255, 255
 # 1 = F1-F12 blink red while the pump or the radiator fans read 0 RPM.
 fan_alarm = 1
-# 1 = F16 toggles turbo cooling; while it is on the key pulses in the `turbo` colour.
+# 1 (or 16) = F16 toggles turbo cooling, 15 = F15 does, for keyboards with no F16; 0 = off.
+# While it is on the key pulses in the `turbo` colour.
 turbo_key = 1
 turbo = 255, 0, 0
 # Claude Code activity on the numpad ring (7 8 9 6 3 2 1 4): a light circles while any
@@ -107,3 +108,7 @@ stop = 50, 255, 0, 0
 # 1 = unmute the Sound Blaster G3's speaker output when it appears (at login, and when it is
 # plugged back in). Only the mute is cleared; the volume is not touched.
 unmute_speakers = 0
+
+# 1 = F13 and F14 latch the flight and joystick profiles; pressing the lit one again returns
+# to typing. The keys must send plain F13 and F14 (Keychron Launcher). 0 = off.
+profile_toggle = 0

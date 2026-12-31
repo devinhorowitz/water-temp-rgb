@@ -93,7 +93,8 @@ fan_bar_max = 80
 fan_bar_colour = 255, 255, 255
 # 1 = F1-F12 blink red while the pump or the radiator fans read 0 RPM.
 fan_alarm = 1
-# 1 = F16 toggles turbo cooling; while it is on the key pulses in the `turbo` colour.
+# 1 (or 16) = F16 toggles turbo cooling, 15 = F15 does, for keyboards with no F16; 0 = off.
+# While it is on the key pulses in the `turbo` colour.
 turbo_key = 1
 turbo = 255, 0, 0
 # Claude Code activity on the numpad ring (7 8 9 6 3 2 1 4): a light circles while any
@@ -121,6 +122,11 @@ fixed_temp = 38
 # Keyboard profile to show: -1 = ask the keyboard (follows F13/F14/F15), 0 = none,
 # 1, 2 or 3 = force that one. Profile 3 is the joystick profile.
 profile = -1
+# 1 = F13 and F14 are latching profile switches run by this program: F13 turns the flight
+# profile (2) on, F14 the joystick profile (3); pressing the lit one again goes back to
+# typing (profile 1). The two keys must send plain F13 and F14 (set in Keychron Launcher),
+# not the keyboard's own Profile 1/2/3 codes. 0 = the keyboard's F13/F14/F15 pick 1/2/3.
+profile_toggle = 0
 
 # Colour scale: stop = temperature C, red, green, blue (0-255). At least two, coldest first.
 # Colours blend smoothly between stops.
@@ -183,6 +189,7 @@ struct Config {
     sensor: bool,
     fixed_temp: f32,
     turbo_key: bool,
+    turbo_f15: bool,
     fan_bar: bool,
     fan_alarm: bool,
     fan_bar_min: f32,
@@ -190,6 +197,7 @@ struct Config {
     fan_bar_colour: [f32; 3],
     turbo: [f32; 3],
     profile: i8,
+    profile_toggle: bool,
     stick_reactive: bool,
     stick_glow: f32,
     keys_reactive: bool,
@@ -234,6 +242,7 @@ impl Config {
             sensor: true,
             fixed_temp: 38.0,
             turbo_key: false,
+            turbo_f15: false,
             fan_bar: false,
             fan_alarm: false,
             fan_bar_min: 0.0,
@@ -241,6 +250,7 @@ impl Config {
             fan_bar_colour: [0.0; 3],
             turbo: [0.0; 3],
             profile: 0,
+            profile_toggle: false,
             stick_reactive: false,
             stick_glow: 0.0,
             keys_reactive: false,
@@ -293,6 +303,7 @@ impl Config {
                 Some(("accent_brightness", [v])) => { self.accent_brightness = v.clamp(0.0, 1.0); true }
                 Some(("marker_brightness", [v])) => { self.marker_brightness = v.clamp(0.0, 1.0); true }
                 Some(("overheat", [v])) => { self.overheat = *v; true }
+                Some(("profile_toggle", [v])) => { self.profile_toggle = *v != 0.0; true }
                 Some(("profile", [v])) => { self.profile = v.clamp(-1.0, 3.0) as i8; true }
                 Some(("accent", [r, g, b])) => { self.accent = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("marker", [r, g, b])) => { self.marker = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
@@ -310,7 +321,7 @@ impl Config {
                 Some(("unmute_speakers", [v])) => { self.unmute_speakers = *v != 0.0; true }
                 Some(("claude_keys", [v])) => { self.claude_keys = *v != 0.0; true }
                 Some(("claude_colour", [r, g, b])) => { self.claude_colour = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
-                Some(("turbo_key", [v])) => { self.turbo_key = *v != 0.0; true }
+                Some(("turbo_key", [v])) => { self.turbo_key = *v != 0.0; self.turbo_f15 = *v == 15.0; true }
                 Some(("turbo", [r, g, b])) => { self.turbo = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("flight", [r, g, b])) => { self.flight = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
                 Some(("stick", [r, g, b])) => { self.stick = [*r, *g, *b].map(|c| c.clamp(0.0, 255.0)); true }
@@ -511,7 +522,7 @@ impl Config {
             let lit = dim(self.fan_bar_colour, self.marker_brightness);
             return [0, 1, 2].map(|c| (off[c] as f32 + (lit[c] as f32 - off[c] as f32) * fill) as u8);
         }
-        if led == KEY_TURBO && turbo {
+        if led == KEY_TURBO - self.turbo_f15 as usize && turbo {
             return dim(self.turbo, 0.6 + 0.3 * (tau * seconds / 2.5).sin());
         }
         // Colour of the active analog profile: flight (2) or joystick (3).
@@ -527,7 +538,13 @@ impl Config {
             let white = d * d; // pure white at the bottom
             return dim(analog_colour.map(|c| c + (255.0 - c) * white), idle + (1.0 - idle) * d);
         }
-        let marked = (1..=3).contains(&profile) && led == KEYS_PROFILE[profile as usize - 1];
+        // With latching keys, F13 marks profile 2 and F14 profile 3; typing has no marker.
+        let marker = match (self.profile_toggle, profile) {
+            (true, 2 | 3) => Some(KEYS_PROFILE[profile as usize - 2]),
+            (false, 1..=3) => Some(KEYS_PROFILE[profile as usize - 1]),
+            _ => None,
+        };
+        let marked = marker == Some(led);
         // Num Lock is left alone: the keyboard's firmware draws its own indicator on that key.
         if marked && profile >= 2 {
             // An analog profile's marker pulses in that profile's colour so it is hard to miss.
@@ -598,7 +615,7 @@ const KEYS_BLACK_MORE: [usize; 3] = [100, 101, 102];
 /// F13, F14, F15: the keys that select profiles 1, 2 and 3.
 const KEYS_PROFILE: [usize; 3] = [16, 17, 18];
 /// W, A, S, D.
-/// F16: the turbo cooling key.
+/// F16: the turbo cooling key (F15, one LED earlier, with `turbo_key = 15`).
 const KEY_TURBO: usize = 19;
 /// Whether turbo cooling is on.
 static TURBO_ON: AtomicBool = AtomicBool::new(false);
@@ -1096,6 +1113,17 @@ fn query(file: Handle, request: &[u8]) -> Option<[u8; 32]> {
     None
 }
 
+/// Set from the config: F13 and F14 latch profiles 2 and 3 (see `profile_toggle`).
+static PROFILE_TOGGLE: AtomicBool = AtomicBool::new(false);
+/// Windows key codes of F13 and F14, and the profile each one latches.
+const TOGGLE_KEYS: [(i32, u8); 2] = [(0x7C, 2), (0x7D, 3)];
+
+/// Makes `profile` (1-3) the active one with Keychron's "select profile" request
+/// (`A9 11 index`), which does what the keyboard's own profile keys do.
+fn select_profile(file: Handle, profile: u8) -> bool {
+    query(file, &[0xA9, 0x11, profile - 1]).is_some_and(|r| r[2] == 0)
+}
+
 /// Active profile, 1-3. Keychron's firmware answers `A9 10` with the 0-based index in
 /// byte 2 and the profile count in byte 3.
 fn query_profile(file: Handle) -> Option<u8> {
@@ -1122,6 +1150,7 @@ fn watch_profile() {
             if !file.is_null() && file as isize != -1 {
                 let mut applied = 255u8;
                 let mut normal: Option<u8> = None;
+                let mut held = [false; 2];
                 while let (Some(profile), Some(effect)) = (query_profile(file), query_effect(file)) {
                     PROFILE.store(profile, Ordering::Relaxed);
                     EFFECT.store(effect, Ordering::Relaxed);
@@ -1153,6 +1182,19 @@ fn watch_profile() {
                     // Between profile checks, follow the stick keys closely when asked to.
                     let until = Instant::now() + Duration::from_millis(250);
                     while Instant::now() < until {
+                        // A new press of F13 or F14 latches its profile, or lets go of it.
+                        let toggle = PROFILE_TOGGLE.load(Ordering::Relaxed);
+                        for (was, (code, target)) in held.iter_mut().zip(TOGGLE_KEYS) {
+                            // SAFETY: GetAsyncKeyState takes no pointers; the top bit means "down".
+                            let down = toggle && unsafe { GetAsyncKeyState(code) } < 0;
+                            if down && !*was {
+                                let want = if PROFILE.load(Ordering::Relaxed) == target { 1 } else { target };
+                                if select_profile(file, want) {
+                                    PROFILE.store(want, Ordering::Relaxed);
+                                }
+                            }
+                            *was = down;
+                        }
                         let keys = analog_keys(WANT_DEPTH.load(Ordering::Relaxed));
                         if !keys.is_empty() {
                             for (slot, key) in DEPTH.iter().zip(keys) {
@@ -1986,6 +2028,19 @@ fn main() {
             query_profile(file),
             query_effect(file),
         ));
+        // `--profile --raw "05 02 00 0d 00 68"` sends those bytes (hex) and prints the reply.
+        if let Some(text) = args.iter().position(|a| a == "--raw").and_then(|i| args.get(i + 1)) {
+            let bytes: Vec<u8> = text.split_whitespace().filter_map(|b| u8::from_str_radix(b, 16).ok()).collect();
+            if (2..=32).contains(&bytes.len()) {
+                let reply = query(file, &bytes).map(|r| r.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+                say(&format!("raw: {}", reply.unwrap_or_else(|| "no reply".into())));
+            }
+        }
+        // `--profile --select N` also switches to profile N (1-3) and reports the result.
+        let wanted = args.iter().position(|a| a == "--select").and_then(|i| args.get(i + 1)).and_then(|n| n.parse::<u8>().ok());
+        if let Some(n) = wanted.filter(|n| (1..=3).contains(n)) {
+            say(&format!("select {n}: {}\nprofile now: {:?}", select_profile(file, n), query_profile(file)));
+        }
         return;
     }
     if args.iter().any(|a| a == "--fans") {
@@ -2140,9 +2195,9 @@ fn main() {
                 }
             }
         }
-        // F16 toggles turbo cooling on each new press.
+        // The turbo key (F16, or F15) toggles turbo cooling on each new press.
         // SAFETY: GetAsyncKeyState takes no pointers; the top bit means "currently down".
-        let down = config.turbo_key && config.sensor && unsafe { GetAsyncKeyState(0x7F) } < 0;
+        let down = config.turbo_key && config.sensor && unsafe { GetAsyncKeyState(if config.turbo_f15 { 0x7E } else { 0x7F }) } < 0;
         let toggled = down && !turbo_key_down;
         turbo_key_down = down;
         if (toggled || turbo_restore) && !demo && config.sensor {
@@ -2183,6 +2238,7 @@ fn main() {
             });
         CLAUDE_KEYS.store(config.claude && config.claude_keys, Ordering::Relaxed);
         UNMUTE.store(config.unmute_speakers, Ordering::Relaxed);
+        PROFILE_TOGGLE.store(config.profile_toggle, Ordering::Relaxed);
         for slot in 0..3 {
             SLOT_VK[slot].store(config.claude_slot_keys[slot], Ordering::Relaxed);
         }

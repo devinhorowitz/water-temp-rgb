@@ -55,7 +55,7 @@ arrows:
 | Flight keys | In profile 2 (flight): W, A, S, D, Q, E, Space and Left Ctrl in the `flight` colour, brightening with depth |
 | F1-F4, F9-F12 | Radiator fan speed, mirrored: F1 and F12 light at `fan_bar_min` duty, filling inward to F4 and F9 at `fan_bar_max` |
 | F5-F8 | Pulse in the `turbo` colour while turbo cooling is on |
-| F16 | Toggles turbo cooling; pulses in the `turbo` colour while it is on |
+| F16 (F15 with `turbo_key = 15`) | Toggles turbo cooling; pulses in the `turbo` colour while it is on |
 | F1-F12 | Blink red while the pump or the radiator fans read 0 RPM |
 | Num Lock | Left to the keyboard's own indicator |
 
@@ -63,6 +63,12 @@ The active profile is read from the keyboard over its raw HID interface with Key
 read-only "profiles info" request (`A9 10`), four times a second, so the marker follows the
 profile keys with no firmware change. The firmware reloads its saved effect after a profile
 switch; the program notices that (VIA "get RGB effect") and asks OpenRGB for direct mode again.
+With `profile_toggle = 1` the program switches profiles itself, for keyboards with fewer
+spare keys: F13 latches the flight profile and F14 the joystick profile, and pressing the lit
+key again returns to typing (profile 1). It uses Keychron's "select profile" request
+(`A9 11 index`), the same thing the keyboard's own profile keys do. Map those two keys to
+plain F13 and F14 in Keychron Launcher first; F15 is then free.
+
 Key depth for the stick keys comes from Keychron's read-only "realtime travel" request
 (`A9 30 row col`); while profile 3 is active the keyboard is redrawn about 40 times a second.
 Held keys are found with `GetAsyncKeyState`, 40 times a second; that state is used only for the
